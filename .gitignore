@@ -219,3 +219,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local PDFs (course specs and labs)
+pdf/
+
+# Datasets, checkpoints, archives, and experiment logs
+data/
+*.pt
+*.pth
+*.ckpt
+*.zip
+wandb/
+.DS_Store
+
+
