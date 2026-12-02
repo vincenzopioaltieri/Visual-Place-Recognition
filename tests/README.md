@@ -4,10 +4,10 @@ Each owner is responsible for testing their own modules.
 
 ## Responsibilities
 
-- P1: Dataset loading, split reproducibility and SALAD.
-- P2: Contrastive Loss, Training Engine, checkpointing and NetVLAD.
-- P3: Retrieval and evaluation metrics.
-- P4: Backbone, fine-tuning strategies and GeM.
+- P1 (Miky): Dataset loading, split reproducibility and SALAD.
+- P2 (Fede): Contrastive Loss, Training Engine, checkpointing and NetVLAD.
+- P3 (Cla): Retrieval and evaluation metrics.
+- P4 (Vince): Backbone, fine-tuning strategies and GeM.
 
 ## Testing Guidelines
 

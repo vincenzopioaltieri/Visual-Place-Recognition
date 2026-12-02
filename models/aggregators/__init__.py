@@ -1,7 +1,7 @@
 """Aggregation modules for visual place recognition.
 
 Planned modules:
-- GeM: Owner 4
-- NetVLAD: Owner 2
-- SALAD: Owner 1
+- GeM: P4 (Vince)
+- NetVLAD: P2 (Fede)
+- SALAD: P1 (Miky)
 """

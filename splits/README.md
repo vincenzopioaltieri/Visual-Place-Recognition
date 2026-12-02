@@ -1,6 +1,6 @@
 # Dataset Splits
 
-Owner: P1 — Data Engineering & SALAD.
+Owner: P1 (Miky) — Data Engineering & SALAD.
 
 ## Purpose
 

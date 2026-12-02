@@ -12,9 +12,9 @@ Living engineering log tracking runs, validation metrics, Gate-only test metrics
 | Step | Date | Owner | W&B Group / Run | Key Val Metrics (`GSV-XS` R@1/5/10) | Key Test Metrics `[Gate only]` (`SF-XS` / `Tokyo-XS` / `SVOX` avg) | Decision |
 | :---: | :---: | :---: | :--- | :--- | :--- | :--- |
 | Step 0 | 2026-11-26 | Team | *infra-bootstrap* | — | — | Starter repo audited; plan & theory cards created. |
-| Step 1 | TBD | Owner 3 | `step1_zeroshot_r18_gap` | — | TBD *(Row 1: 7 test sets)* | Baseline anchor. |
-| Step 1 | TBD | Owner 4 | `step1_ft_pilot_*` | TBD | *Do not evaluate* | Pick & freeze single `ft_strategy`. |
-| Step 2 | TBD | Owners A–D | `step2_r18_{gem,netvlad,salad}` | TBD | TBD *(Gate 2 Table 1)* | Freeze baselines; pick Extension `6.x`. |
+| Step 1 | TBD | P3 (Cla) | `step1_zeroshot_r18_gap` | TBD *(Row 1 val smoke test)* | *Defer to Step 2* | Baseline anchor verified on val. |
+| Step 1 | TBD | P4 (Vince) | `step1_ft_pilot_*` | TBD | *Do not evaluate* | Pick & freeze single `ft_strategy`. |
+| Step 2 | TBD | P1–P4 (Miky, Fede, Cla, Vince) | `step2_r18_{salad,netvlad,gem}` | TBD | TBD *(Gate 2 Table 1)* | Pick Extension (val only) → freeze Table 1. |
 | Step 3 | TBD | Team | `step3_ext6x_*` | TBD | TBD *(Gate 3)* | Freeze extension results. |
 
 ---
