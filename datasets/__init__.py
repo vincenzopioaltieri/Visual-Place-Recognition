@@ -7,6 +7,7 @@ from datasets.train_dataset import (
     PlaceDataset,
     group_gsv_images,
     place_id_from_path,
+    split_places,
 )
 from datasets.transforms import (
     list_images,
@@ -20,6 +21,7 @@ __all__ = [
     "PlaceDataset",
     "group_gsv_images",
     "place_id_from_path",
+    "split_places",
     "list_images",
     "make_transform",
 ]
