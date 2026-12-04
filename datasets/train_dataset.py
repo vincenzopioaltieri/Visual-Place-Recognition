@@ -54,6 +54,28 @@ def split_places(places, val_fraction=0.1, seed=42):
     return train_places, val_places
 
 
+def split_places(places, val_fraction=0.1, seed=42):
+    """Split place-grouped images into disjoint train and validation dicts by place_id."""
+    if not 0.0 < val_fraction < 1.0:
+        raise ValueError("val_fraction must be strictly between 0 and 1.")
+    all_ids = sorted(places)
+    if len(all_ids) < 2:
+        raise ValueError("At least two places are required to create a train/val split.")
+
+    rng = np.random.default_rng(seed)
+    shuffled_ids = rng.permutation(all_ids)
+    val_count = max(1, round(len(all_ids) * val_fraction))
+    if val_count >= len(all_ids):
+        raise ValueError("The validation split leaves no training places.")
+
+    val_ids = sorted(shuffled_ids[:val_count].tolist())
+    train_ids = sorted(shuffled_ids[val_count:].tolist())
+
+    train_places = {place_id: places[place_id] for place_id in train_ids}
+    val_places = {place_id: places[place_id] for place_id in val_ids}
+    return train_places, val_places
+
+
 class PlaceDataset(Dataset):
     """The fields are: 
 - place_ids: a list of paths
