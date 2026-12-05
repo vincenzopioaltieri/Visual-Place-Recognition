@@ -1,6 +1,8 @@
 """Training helpers, reproducibility, and checkpoint persistence."""
 
 import random
+import shutil
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -59,3 +61,82 @@ def save_checkpoint(path, model, optimizer, scaler, epoch, best_recall, args):
         checkpoint["cuda_rng_state"] = torch.cuda.get_rng_state_all()
     torch.save(checkpoint, temporary_path)
     temporary_path.replace(path)
+
+
+def save_reproducible_checkpoint(
+    checkpoint_dir,
+    epoch,
+    model,
+    optimizer,
+    scheduler=None,
+    scaler=None,
+    metrics=None,
+    is_best=False,
+):
+    """Save model, optimizer, optional scheduler/scaler, metrics, and RNG states atomically."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    state = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+        "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
+        "metrics": metrics or {},
+        "python_rng_state": random.getstate(),
+        "numpy_rng_state": np.random.get_state(),
+        "torch_rng_state": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
+
+    epoch_path = ckpt_dir / f"checkpoint_epoch_{epoch:03d}.pth"
+    latest_path = ckpt_dir / "checkpoint_latest.pth"
+    tmp_path = ckpt_dir / f".checkpoint_epoch_{epoch:03d}.tmp"
+    torch.save(state, tmp_path)
+    tmp_path.replace(epoch_path)
+    shutil.copy2(epoch_path, latest_path)
+
+    if is_best:
+        shutil.copy2(epoch_path, ckpt_dir / "checkpoint_best.pth")
+
+    return epoch_path
+
+
+def load_reproducible_checkpoint(
+    checkpoint_path,
+    model,
+    optimizer=None,
+    scheduler=None,
+    scaler=None,
+    map_location="cpu",
+    restore_rng=True,
+):
+    """Load model/optimizer/scheduler/scaler states and RNG states, returning (start_epoch, metrics)."""
+    ckpt_path = Path(checkpoint_path)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+
+    state = torch.load(ckpt_path, map_location=map_location, weights_only=False)
+    model.load_state_dict(state["model_state_dict"])
+
+    if optimizer is not None and state.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+    if scheduler is not None and state.get("scheduler_state_dict") is not None:
+        scheduler.load_state_dict(state["scheduler_state_dict"])
+    if scaler is not None and state.get("scaler_state_dict") is not None:
+        scaler.load_state_dict(state["scaler_state_dict"])
+
+    if restore_rng:
+        if "python_rng_state" in state:
+            random.setstate(state["python_rng_state"])
+        if "numpy_rng_state" in state:
+            np.random.set_state(state["numpy_rng_state"])
+        if "torch_rng_state" in state:
+            torch.set_rng_state(state["torch_rng_state"].cpu())
+        if torch.cuda.is_available() and "cuda_rng_state" in state:
+            torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda_rng_state"]])
+
+    start_epoch = state.get("epoch", 0) + 1
+    return start_epoch, state.get("metrics", {})
