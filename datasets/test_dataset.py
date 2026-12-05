@@ -10,6 +10,8 @@ from datasets.transforms import make_transform
 
 
 class PathDataset(Dataset):
+    """Dataset that loads RGB images from a sequence of file paths and returns (tensor, index)."""
+
     def __init__(self, paths, transform=None):
         self.paths = list(paths)
         self.transform = transform or make_transform()
@@ -23,6 +25,7 @@ class PathDataset(Dataset):
 
 
 def coordinates_from_paths(paths):
+    """Parse (easting, northing) UTM coordinates from '@'-delimited image filenames as an (N, 2) float64 array."""
     coordinates = []
     for path in paths:
         fields = Path(path).name.split("@")
@@ -36,6 +39,7 @@ def coordinates_from_paths(paths):
 
 
 def benchmark_sets(data_root):
+    """Return (dataset_name, database_dir, [(query_split_name, query_dir), ...]) tuples for SF-XS, Tokyo-XS, and SVOX."""
     root = Path(data_root)
     svox_root = root / "svox/images/test"
     return [
