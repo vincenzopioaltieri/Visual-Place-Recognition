@@ -12,7 +12,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# Built-in lazy module/class targets so P1 (SALAD), P2 (NetVLAD), and P4 (GeM)
+from models.aggregators.salad import SALAD
+
+# Built-in lazy module/class targets so P2 (NetVLAD) and P4 (GeM)
 # can add their files independently without merge conflicts in this module.
 _LAZY_AGGREGATORS = {
     "gem": ("models.aggregators.gem", "GeM"),
@@ -62,6 +64,7 @@ class GlobalAvgPool(BaseAggregator):
 
 AGGREGATOR_REGISTRY: dict[str, type[nn.Module]] = {
     "avg": GlobalAvgPool,
+    "salad": SALAD,
 }
 
 
@@ -131,6 +134,7 @@ __all__ = [
     "AGGREGATOR_REGISTRY",
     "BaseAggregator",
     "GlobalAvgPool",
+    "SALAD",
     "build_aggregator",
     "register_aggregator",
 ]

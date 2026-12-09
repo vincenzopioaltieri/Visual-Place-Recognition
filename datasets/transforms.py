@@ -11,6 +11,7 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 
 def make_transform(training=False):
+    """Apply 3 random transformations to the image and normalize it"""
     steps = [transforms.Resize(IMAGE_SIZE, antialias=True)]
     if training:
         steps.append(transforms.RandAugment(num_ops=3))
@@ -19,6 +20,7 @@ def make_transform(training=False):
 
 
 def list_images(folder):
+    """Check that the specified path (String or Path) actually exists and that there are image files"""
     folder = Path(folder)
     if not folder.is_dir():
         raise FileNotFoundError(f"Image folder does not exist: {folder}")
