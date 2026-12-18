@@ -10,10 +10,21 @@ def parse_args(argv=None):
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--mode", choices=("evaluate", "train"), required=True)
-    parser.add_argument("--backbone", choices=("resnet18", "resnet50"), default="resnet50")
+    parser.add_argument("--backbone", choices=("resnet18", "resnet50"), default="resnet18")
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     parser.add_argument("--train-dir", type=Path, default=Path("data/gsv_xs/train"))
     parser.add_argument("--checkpoint", type=Path, help="trained checkpoint to evaluate")
+    parser.add_argument(
+        "--skip-zeroshot",
+        action="store_true",
+        help="with --checkpoint, evaluate only the trained model (skip the zero-shot GAP row)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="device for extraction and retrieval; auto uses CUDA when available",
+    )
     parser.add_argument("--resume", type=Path, help="checkpoint to resume training from")
     parser.add_argument(
         "--output-dir",

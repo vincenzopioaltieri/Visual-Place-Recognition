@@ -49,7 +49,9 @@ def recall_at_n(
     database_paths,
     query_paths,
     threshold,
+    device=None,
 ):
+    """Recall@N of the queries; ``device`` runs the similarity search (default CPU)."""
     if len(database_paths) == 0 or len(query_paths) == 0:
         raise ValueError("Recall evaluation requires non-empty database and query sets.")
     neighbors = NearestNeighbors(n_jobs=-1)
@@ -61,7 +63,7 @@ def recall_at_n(
     )
     no_positive_queries = sum(len(indices) == 0 for indices in positives)
     k = min(max(RECALL_VALUES), len(database_paths))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(device) if device is not None else torch.device("cpu")
     database = torch.from_numpy(database_descriptors).to(device)
     queries = torch.from_numpy(query_descriptors)
     hits = np.zeros(len(RECALL_VALUES), dtype=np.int64)
@@ -117,6 +119,7 @@ def evaluate_benchmarks(model, data_root, device, args):
                 database_paths,
                 query_paths,
                 args.positive_dist_threshold,
+                device=device,
             )
             results[dataset_name][subset_name] = metrics
             print(f"{dataset_name} / {subset_name}: {metrics}")
