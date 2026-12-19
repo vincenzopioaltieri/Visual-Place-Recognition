@@ -7,6 +7,7 @@ import torch
 from evaluation import evaluate_benchmarks
 from models import ResNetDescriptor
 from parser import parse_args
+from results_schema import DENOMINATOR, RECALL_UNIT, validate_results
 from training import train
 from utils import seed_everything
 
@@ -132,8 +133,11 @@ def main(argv=None):
         all_results[model_name] = {
             **model_record(model),
             "positive_distance_threshold_m": args.positive_dist_threshold,
+            "recall_unit": RECALL_UNIT,
+            "denominator": DENOMINATOR,
             **evaluate_benchmarks(model, args.data_root, device, args),
         }
+    validate_results(all_results)
     result_path = args.output_dir / "results.json"
     _write_results(result_path, all_results)
     print(f"Saved metrics to {result_path}")

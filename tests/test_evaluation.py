@@ -123,7 +123,13 @@ def test_evaluate_checkpoint_only_writes_model_record(tmp_path, monkeypatch):
     def fake_evaluate_benchmarks(model, data_root, device, args):
         seen["aggregation"] = model.aggregation
         seen["device"] = device
-        return {"SF-XS": {"test": {"R@1": 50.0}}}
+        metrics = {"R@1": 50.0, "R@5": 60.0, "R@10": 70.0, "R@20": 80.0,
+                   "queries": 10, "queries_without_positives": 0}
+        return {
+            "SF-XS": {"test": dict(metrics)},
+            "Tokyo-XS": {"test": dict(metrics)},
+            "SVOX": {c: dict(metrics) for c in ("snow", "rain", "sun", "night", "overcast")},
+        }
 
     monkeypatch.setattr(main_module, "evaluate_benchmarks", fake_evaluate_benchmarks)
     main_module.main(
@@ -143,6 +149,8 @@ def test_evaluate_checkpoint_only_writes_model_record(tmp_path, monkeypatch):
     assert record["output_dim"] == model.output_dim
     assert record["positive_distance_threshold_m"] == 25.0
     assert record["SF-XS"]["test"]["R@1"] == 50.0
+    assert record["recall_unit"] == "percent"
+    assert record["denominator"] == "all_queries"
     assert seen == {"aggregation": "salad", "device": torch.device("cpu")}
 
 
