@@ -1,6 +1,8 @@
 """Descriptor extraction and recall evaluation."""
 
+import json
 import random
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -19,6 +21,7 @@ RECALL_VALUES = (1, 5, 10, 20)
 
 
 def extract_descriptors(model, paths, device, batch_size, num_workers):
+    device = torch.device(device)
     loader = DataLoader(
         PathDataset(paths, make_transform()),
         batch_size=batch_size,
@@ -157,3 +160,96 @@ def validation_recall(model, places, validation_ids, device, args):
                     if positive in ranked_indices[:recall_value]:
                         hits[value_index] += 1
     return (hits / len(query_paths) * 100).round(2).tolist()
+
+
+def load_validation_pairs(manifest_path, train_dir):
+    """Read the deterministic gallery/query pairs of the split manifest (C01)."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    pairs = manifest.get("val_pairs") or []
+    if not pairs:
+        raise ValueError(f"The split manifest has no val_pairs: {manifest_path}")
+    root = Path(train_dir)
+    gallery_paths = [root / pair["gallery"] for pair in pairs]
+    query_paths = [root / pair["query"] for pair in pairs]
+    place_ids = [pair["place_id"] for pair in pairs]
+    return gallery_paths, query_paths, place_ids
+
+
+def validation_recall_from_manifest(
+    model,
+    manifest_path,
+    train_dir,
+    device,
+    batch_size=64,
+    num_workers=0,
+    utm_threshold=None,
+):
+    """Recall@N on GSV-XS validation using the manifest pairs.
+
+    Each validation place gives one gallery and one query image. The main
+    criterion is Place ID: a query is correct when its own place's gallery
+    image is retrieved. With ``utm_threshold`` (metres) the same ranking is
+    also scored with the geographic criterion used on the test sets, to
+    compare the two (P3.05):
+
+    - ``utm``: Recall@N where any gallery image within the threshold counts;
+    - ``queries_with_other_places_within_threshold``: queries that have a
+      gallery image of another place within the threshold;
+    - ``pairs_beyond_threshold``: queries whose own gallery image is farther
+      than the threshold.
+    """
+    gallery_paths, query_paths, _ = load_validation_pairs(manifest_path, train_dir)
+    gallery = extract_descriptors(model, gallery_paths, device, batch_size, num_workers)
+    queries = extract_descriptors(model, query_paths, device, batch_size, num_workers)
+    gallery = torch.from_numpy(gallery).to(device)
+    queries = torch.from_numpy(queries)
+    k = min(max(RECALL_VALUES), len(gallery_paths))
+
+    utm_positives = None
+    if utm_threshold is not None:
+        neighbors = NearestNeighbors(n_jobs=-1)
+        neighbors.fit(coordinates_from_paths(gallery_paths))
+        utm_positives = neighbors.radius_neighbors(
+            coordinates_from_paths(query_paths),
+            radius=utm_threshold,
+            return_distance=False,
+        )
+
+    hits = np.zeros(len(RECALL_VALUES), dtype=np.int64)
+    utm_hits = np.zeros(len(RECALL_VALUES), dtype=np.int64)
+    with torch.inference_mode():
+        for start in range(0, len(queries), 256):
+            rankings = (
+                (queries[start : start + 256].to(device) @ gallery.T)
+                .topk(k, dim=1)
+                .indices.cpu()
+                .numpy()
+            )
+            for offset, ranked_indices in enumerate(rankings):
+                query_index = start + offset
+                for value_index, recall_value in enumerate(RECALL_VALUES):
+                    top = ranked_indices[:recall_value]
+                    if query_index in top:
+                        hits[value_index] += 1
+                    if utm_positives is not None and np.intersect1d(
+                        top, utm_positives[query_index]
+                    ).size:
+                        utm_hits[value_index] += 1
+
+    def as_recalls(counts):
+        values = (counts / len(query_paths) * 100).round(2).tolist()
+        return {f"R@{value}": recall for value, recall in zip(RECALL_VALUES, values)}
+
+    metrics = {**as_recalls(hits), "queries": len(query_paths), "criterion": "place_id"}
+    if utm_positives is not None:
+        metrics["utm"] = {
+            **as_recalls(utm_hits),
+            "positive_distance_threshold_m": utm_threshold,
+            "queries_with_other_places_within_threshold": int(
+                sum(np.any(indices != index) for index, indices in enumerate(utm_positives))
+            ),
+            "pairs_beyond_threshold": int(
+                sum(index not in indices for index, indices in enumerate(utm_positives))
+            ),
+        }
+    return metrics
