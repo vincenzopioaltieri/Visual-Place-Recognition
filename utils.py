@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
+import torch.nn.functional as F
 
 def seed_everything(seed):
     """Set seed for reproducibility across common Python ML libraries."""
@@ -23,10 +23,39 @@ def seed_everything(seed):
     torch.backends.cudnn.benchmark = False
 
 def contrastive_loss(descriptors, labels, margin=0.5):
-    """TODO: implement the project's contrastive objective and return a scalar loss."""
-    raise NotImplementedError(
-        "Students should implement the contrastive loss using descriptors, labels, and margin."
-    )
+    """Cosine contrastive loss for L2-normalized descriptors [B, D] and place IDs [B].
+
+    Average positive and negative pairs separately, including negatives below
+    the similarity margin. An empty group contributes a differentiable zero.
+    """
+    # Casting to half precision can move unit vectors slightly off the unit sphere.
+    with torch.autocast(device_type=descriptors.device.type, enabled=False):
+        descriptors = F.normalize(descriptors.float(), p=2, dim=1)
+        similarities = descriptors @ descriptors.T
+        similarities = similarities.clamp(-1.0, 1.0)
+
+    # The strict upper triangle counts each distinct pair exactly once.
+    same_place = labels[:, None] == labels[None, :]
+    positive_mask = torch.triu(same_place, diagonal=1)
+    negative_mask = torch.triu(~same_place, diagonal=1)
+
+    positive_similarities = similarities[positive_mask]
+    negative_similarities = similarities[negative_mask]
+    positive_losses = 1 - positive_similarities
+    negative_losses = torch.relu(negative_similarities - margin)
+
+    # Summing an empty tensor preserves the gradient path without taking a mean.
+    if positive_losses.numel() > 0:
+        positive_loss = positive_losses.mean()
+    else:
+        positive_loss = positive_losses.sum()
+
+    if negative_losses.numel() > 0:
+        negative_loss = negative_losses.mean()
+    else:
+        negative_loss = negative_losses.sum()
+
+    return positive_loss + negative_loss
 
 
 def save_checkpoint(path, model, optimizer, scaler, epoch, best_recall, args):
