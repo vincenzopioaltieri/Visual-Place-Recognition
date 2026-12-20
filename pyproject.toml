@@ -21,8 +21,11 @@ dependencies = [
 vpr-project = "main:main"
 
 [tool.setuptools]
-py-modules = ["download_datasets", "evaluation", "main", "parser", "training", "utils"]
+py-modules = ["download_datasets", "evaluation", "main", "parser", "results_schema", "training", "utils"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["datasets*", "models*"]
+include = ["datasets*", "models*", "extensions*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -63,6 +63,17 @@ def parse_args(argv=None):
         help="path to the shared training and validation split",
     )
     parser.add_argument("--checkpoint", type=Path, help="trained checkpoint to evaluate")
+    parser.add_argument(
+        "--skip-zeroshot",
+        action="store_true",
+        help="with --checkpoint, evaluate only the trained model (skip the zero-shot GAP row)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="device for extraction and retrieval; auto uses CUDA when available",
+    )
     parser.add_argument("--resume", type=Path, help="checkpoint to resume training from")
     parser.add_argument(
         "--output-dir",

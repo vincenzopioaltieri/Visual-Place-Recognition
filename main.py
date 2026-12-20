@@ -7,8 +7,12 @@ import torch
 from evaluation import evaluate_benchmarks
 from models import ResNetDescriptor
 from parser import parse_args
+from results_schema import DENOMINATOR, RECALL_UNIT, validate_results
 from training import train
 from utils import seed_everything
+
+# Checkpoint metadata needed to rebuild any trained model (contract C03).
+REQUIRED_CHECKPOINT_KEYS = ("model_state_dict", "backbone", "aggregation", "ft_strategy")
 
 
 def _validate_args(args):
@@ -30,6 +34,57 @@ def _validate_args(args):
         raise ValueError("--checkpoint is for evaluation; use --resume when training.")
     if args.mode == "evaluate" and args.resume is not None:
         raise ValueError("--resume is only valid with --mode train.")
+    if args.mode == "evaluate" and args.skip_zeroshot and args.checkpoint is None:
+        raise ValueError("--skip-zeroshot needs --checkpoint, otherwise nothing is evaluated.")
+
+
+def resolve_device(name):
+    """Return the device requested with --device; 'auto' picks CUDA only when available."""
+    if name == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if name == "cuda" and not torch.cuda.is_available():
+        raise ValueError("--device cuda was requested but CUDA is not available.")
+    return torch.device(name)
+
+
+def build_zeroshot_model(backbone_name):
+    """Row 1: ImageNet-pretrained ResNet + GAP on conv5, no fine-tuning (512-D for ResNet18)."""
+    return ResNetDescriptor(
+        "avg",
+        pretrained=True,
+        ft_strategy="zeroshot_conv5",
+        backbone_name=backbone_name,
+    )
+
+
+def model_from_checkpoint(checkpoint):
+    """Rebuild a trained model from its checkpoint metadata (C03) and load its weights."""
+    missing = [key for key in REQUIRED_CHECKPOINT_KEYS if key not in checkpoint]
+    if missing:
+        raise ValueError(
+            "The checkpoint is missing the metadata needed to rebuild the model: "
+            + ", ".join(missing)
+        )
+    model = ResNetDescriptor(
+        checkpoint["aggregation"],
+        pretrained=False,
+        ft_strategy=checkpoint["ft_strategy"],
+        backbone_name=checkpoint["backbone"],
+        agg_config=checkpoint.get("agg_config"),
+        freeze_bn=checkpoint.get("freeze_bn", True),
+    )
+    model.load_state_dict(checkpoint["model_state_dict"])
+    return model
+
+
+def model_record(model):
+    """Model metadata stored next to its metrics in results.json (C04)."""
+    return {
+        "backbone": model.backbone_name,
+        "aggregation": model.aggregation,
+        "ft_strategy": model.ft_strategy,
+        "output_dim": model.output_dim,
+    }
 
 
 def _write_results(path, results):
@@ -42,7 +97,7 @@ def main(argv=None):
     args = parse_args(argv)
     _validate_args(args)
     seed_everything(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(args.device)
     print(f"Device: {device}; input resolution: 224x224")
 
     if args.mode == "train":
@@ -50,35 +105,22 @@ def main(argv=None):
         return
 
     checkpoint = (
-        torch.load(args.checkpoint, map_location=device, weights_only=False)
+        torch.load(args.checkpoint, map_location="cpu", weights_only=False)
         if args.checkpoint
         else None
     )
     backbone_name = checkpoint.get("backbone", args.backbone) if checkpoint else args.backbone
-    models_to_evaluate = [
-        (
-            f"ImageNet {backbone_name} + GAP",
-            ResNetDescriptor(
-                "avg",
-                pretrained=True,
-                backbone_training="frozen",
-                backbone_name=backbone_name,
-            ).to(device),
+
+    models_to_evaluate = []
+    if not args.skip_zeroshot:
+        models_to_evaluate.append(
+            (f"ImageNet {backbone_name} + GAP (zero-shot)", build_zeroshot_model(backbone_name))
         )
-    ]
     if checkpoint is not None:
-        if "backbone_training" not in checkpoint or "model_state_dict" not in checkpoint:
-            raise ValueError("The checkpoint is missing model or backbone metadata.")
-        tuned = ResNetDescriptor(
-            "gem",
-            backbone_training=checkpoint["backbone_training"],
-            backbone_name=backbone_name,
-        ).to(device)
-        tuned.load_state_dict(checkpoint["model_state_dict"])
+        tuned = model_from_checkpoint(checkpoint)
         models_to_evaluate.append(
             (
-                f"GSV-XS {backbone_name} + GeM "
-                f"({checkpoint['backbone_training']} backbone)",
+                f"GSV-XS {tuned.backbone_name} + {tuned.aggregation} ({tuned.ft_strategy})",
                 tuned,
             )
         )
@@ -86,10 +128,16 @@ def main(argv=None):
     args.output_dir.mkdir(parents=True, exist_ok=True)
     all_results = {}
     for model_name, model in models_to_evaluate:
+        model = model.to(device)
         print(f"\nEvaluating {model_name}")
-        all_results[model_name] = evaluate_benchmarks(
-            model, args.data_root, device, args
-        )
+        all_results[model_name] = {
+            **model_record(model),
+            "positive_distance_threshold_m": args.positive_dist_threshold,
+            "recall_unit": RECALL_UNIT,
+            "denominator": DENOMINATOR,
+            **evaluate_benchmarks(model, args.data_root, device, args),
+        }
+    validate_results(all_results)
     result_path = args.output_dir / "results.json"
     _write_results(result_path, all_results)
     print(f"Saved metrics to {result_path}")
