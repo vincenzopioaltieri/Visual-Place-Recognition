@@ -84,6 +84,18 @@ def _build_optimizer(model, args):
     raise ValueError(f"Unknown optimizer: {args.optimizer}")
 
 
+def prepare_batch(images, labels, device):
+    """Map image and label at [p, k] to the same batch index p * K + k."""
+    if images.ndim != 5 or labels.ndim != 2 or images.shape[:2] != labels.shape:
+        raise ValueError(
+            "Expected images [P, K, C, H, W] and labels [P, K] with matching P and K, "
+            f"got {tuple(images.shape)} and {tuple(labels.shape)}."
+        )
+    images = images.flatten(0, 1).to(device, non_blocking=True)
+    labels = labels.flatten().to(device, non_blocking=True)
+    return images, labels
+
+
 def train(args, device):
     train_places = _load_training_split(args)
     training_dataset = PlaceDataset(
@@ -162,8 +174,7 @@ def train(args, device):
         model.train()
         loss_total, steps = 0.0, 0
         for images, labels in training_loader:
-            images = images.flatten(0, 1).to(device, non_blocking=True)
-            labels = labels.flatten().to(device, non_blocking=True)
+            images, labels = prepare_batch(images, labels, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
                 device_type=device.type,
