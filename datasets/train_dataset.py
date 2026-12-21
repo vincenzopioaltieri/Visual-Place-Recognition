@@ -115,8 +115,16 @@ def load_split_manifest(manifest_path, train_dir):
         raise FileNotFoundError(f"Split manifest not found: {manifest_file}")
 
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    train_ids = list(manifest["train_place_ids"])
-    val_ids = list(manifest["val_place_ids"])
+    for key in ("train_place_ids", "val_place_ids"):
+        ids = manifest.get(key) if isinstance(manifest, dict) else None
+        if not isinstance(ids, list) or not ids:
+            raise ValueError(f"{key} must be a non-empty list in the split manifest.")
+        if not all(isinstance(pid, str) and pid for pid in ids):
+            raise ValueError(f"{key} must contain non-empty place ID strings.")
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"Duplicate place IDs in {key}.")
+    train_ids = sorted(manifest["train_place_ids"])
+    val_ids = sorted(manifest["val_place_ids"])
 
     if not set(train_ids).isdisjoint(val_ids):
         raise ValueError("Data leakage detected in manifest: train and validation place_ids overlap.")
@@ -124,7 +132,7 @@ def load_split_manifest(manifest_path, train_dir):
     expected_hash = manifest.get("sha256")
     if expected_hash is not None:
         split_payload = json.dumps(
-            {"train": sorted(train_ids), "validation": sorted(val_ids)},
+            {"train": train_ids, "validation": val_ids},
             separators=(",", ":"),
         )
         actual_hash = hashlib.sha256(split_payload.encode()).hexdigest()
