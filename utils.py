@@ -3,6 +3,7 @@
 import random
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -84,28 +85,35 @@ def training_config(args):
     }
 
 
-def save_checkpoint(path, model, optimizer, scaler, epoch, best_recall, args):
+def save_checkpoint(path, model, optimizer, scaler, epoch, best_recall, args, *, scheduler=None):
+    """Write a C03 snapshot without replacing a valid file on serialization failure."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_suffix(".tmp")
     checkpoint = {
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
         "scaler_state_dict": scaler.state_dict(),
         "epoch": epoch,
         "best_validation_recall_at_1": best_recall,
         "seed": args.seed,
         **model_config(model),
+        "loss_type": "cosine_contrastive",
         "similarity_margin": args.similarity_margin,
         "training_split_hash": args.training_split_hash,
         "training_config": training_config(args),
         "python_rng_state": random.getstate(),
         "numpy_rng_state": np.random.get_state(),
         "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
     }
-    if torch.cuda.is_available():
-        checkpoint["cuda_rng_state"] = torch.cuda.get_rng_state_all()
-    torch.save(checkpoint, temporary_path)
-    temporary_path.replace(path)
+    if getattr(args, "wandb_run_id", None) is not None:
+        checkpoint["wandb_run_id"] = args.wandb_run_id
+
+    # Keep the temporary file on the same filesystem for an atomic replacement.
+    with TemporaryDirectory(dir=path.parent) as temp_dir:
+        temporary_path = Path(temp_dir) / path.name
+        torch.save(checkpoint, temporary_path)
+        temporary_path.replace(path)
 
 
 def save_reproducible_checkpoint(

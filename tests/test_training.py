@@ -175,3 +175,66 @@ def test_requested_optimizer_uses_only_trainable_parameters(name, cls):
     optimizer = training._build_optimizer(model, args)
     assert type(optimizer) is cls
     assert optimizer.param_groups[0]["params"] == [model.weight]
+
+
+def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, monkeypatch):
+    args, manifest = experiment
+    args.epochs = 2
+    # R@5 improves while R@1 gets worse in the second epoch.
+    metrics = iter([
+        {"R@1": 80.0, "R@5": 90.0, "R@10": 95.0, "R@20": 100.0},
+        {"R@1": 65.0, "R@5": 98.0, "R@10": 99.0, "R@20": 100.0},
+    ])
+    monkeypatch.setattr(
+        training, "validation_recall_from_manifest", lambda *a, **kw: next(metrics)
+    )
+    training.train(args, torch.device("cpu"))
+
+    for filename, epoch in (("last.pt", 2), ("best.pt", 1)):
+        checkpoint = torch.load(args.output_dir / filename, map_location="cpu", weights_only=False)
+        assert checkpoint["epoch"] == epoch
+        assert checkpoint["best_validation_recall_at_1"] == 80.0
+        assert checkpoint["model_state_dict"]
+        assert checkpoint["optimizer_state_dict"]["state"]
+        assert checkpoint["scheduler_state_dict"] is None
+        assert checkpoint["scaler_state_dict"] == {}
+        assert checkpoint["loss_type"] == "cosine_contrastive"
+        assert checkpoint["similarity_margin"] == args.similarity_margin
+        assert checkpoint["training_split_hash"] == manifest["sha256"]
+        assert checkpoint["training_config"]["learning_rate"] == args.learning_rate
+        assert checkpoint["backbone"] == args.backbone
+        assert checkpoint["aggregation"] == args.aggregation
+        assert checkpoint["agg_config"] == args.agg_config
+        assert checkpoint["ft_strategy"] == args.ft_strategy
+        assert checkpoint["output_dim"] == 256
+        assert isinstance(checkpoint["freeze_bn"], bool)
+        for source in ("python", "numpy", "torch", "cuda"):
+            assert f"{source}_rng_state" in checkpoint
+
+    history = json.loads((args.output_dir / "training_history.json").read_text())
+    assert history["best_epoch"] == 1
+    assert [row["optimizer_steps"] for row in history["history"]] == [1, 1]
+
+
+def test_failed_save_keeps_previous_checkpoint(experiment, monkeypatch):
+    args, manifest = experiment
+    args.training_split_hash = manifest["sha256"]
+    model = training.ResNetDescriptor(pretrained=False, backbone_name="resnet18")
+    optimizer = training._build_optimizer(model, args)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    path = args.output_dir / "last.pt"
+    training.save_checkpoint(path, model, optimizer, scaler, 1, 80.0, args, scheduler=scheduler)
+
+    def interrupted_save(checkpoint, temporary_path):
+        temporary_path.write_bytes(b"partial write")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", interrupted_save)
+    with pytest.raises(OSError, match="disk full"):
+        training.save_checkpoint(path, model, optimizer, scaler, 2, 90.0, args)
+
+    assert list(args.output_dir.iterdir()) == [path]
+    original = torch.load(path, map_location="cpu", weights_only=False)
+    assert original["epoch"] == 1
+    assert original["scheduler_state_dict"] == scheduler.state_dict()
