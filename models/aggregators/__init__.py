@@ -62,8 +62,11 @@ class GlobalAvgPool(BaseAggregator):
         return F.adaptive_avg_pool2d(features, 1).flatten(1)
 
 
+from models.aggregators.gem import GeM  # noqa: E402
+
 AGGREGATOR_REGISTRY: dict[str, type[nn.Module]] = {
     "avg": GlobalAvgPool,
+    "gem": GeM,
     "salad": SALAD,
 }
 
@@ -133,6 +136,7 @@ def build_aggregator(
 __all__ = [
     "AGGREGATOR_REGISTRY",
     "BaseAggregator",
+    "GeM",
     "GlobalAvgPool",
     "SALAD",
     "build_aggregator",
