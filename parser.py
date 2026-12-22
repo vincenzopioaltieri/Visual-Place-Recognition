@@ -85,7 +85,10 @@ def parse_args(argv=None):
     parser.add_argument("--eval-batch-size", type=int, default=64)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--steps-per-epoch", type=int, default=1000)
+    parser.add_argument(
+        "--steps-per-epoch", type=int, default=1000,
+        help="batches per epoch, restarting the shuffled training loader as needed",
+    )
     parser.add_argument("--batch-size", type=int, default=32, help="places per training batch")
     parser.add_argument("--images-per-place", type=int, default=4)
     parser.add_argument("--min-images-per-place", type=int, default=4)
@@ -96,8 +99,8 @@ def parse_args(argv=None):
         default="sgd",
         help="optimizer for model training",
     )
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--learning-rate", type=float, default=1e-4, help="positive optimizer learning rate")
+    parser.add_argument("--weight-decay", type=float, default=1e-4, help="non-negative optimizer weight decay")
     parser.add_argument(
         "--similarity-margin",
         type=float,

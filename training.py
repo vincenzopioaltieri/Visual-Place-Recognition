@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import random
 
 import numpy as np
@@ -71,6 +72,10 @@ def _load_training_split(args):
 
 
 def _build_optimizer(model, args):
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        raise ValueError("--learning-rate must be finite and positive.")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        raise ValueError("--weight-decay must be finite and non-negative.")
     parameters = [p for p in model.parameters() if p.requires_grad]
     if not parameters:
         raise ValueError("No trainable parameters. Choose a trainable head or --ft-strategy.")
@@ -96,6 +101,53 @@ def prepare_batch(images, labels, device):
     return images, labels
 
 
+def _epoch_batches(loader, steps_per_epoch):
+    """Re-enter the loader to reshuffle and resample views without caching batches."""
+    if steps_per_epoch < 1:
+        raise ValueError("--steps-per-epoch must be positive.")
+    remaining = steps_per_epoch
+    while remaining:
+        before = remaining
+        for batch in loader:
+            yield batch
+            remaining -= 1
+            if remaining == 0:
+                return
+        if remaining == before:
+            raise RuntimeError("The training data loader produced no batches.")
+
+
+def _train_epoch(model, loader, optimizer, scaler, device, args):
+    # ResNetDescriptor applies its own BN policy to the backbone only.
+    model.train()
+    loss_total = 0.0
+    updates = 0
+
+    def count_update(_optimizer, _args, _kwargs):
+        # GradScaler can skip optimizer.step() when gradients are not finite.
+        nonlocal updates
+        updates += 1
+
+    with optimizer.register_step_post_hook(count_update):
+        for images, labels in _epoch_batches(loader, args.steps_per_epoch):
+            images, labels = prepare_batch(images, labels, device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.float16,
+                enabled=device.type == "cuda",
+            ):
+                descriptors = model(images)
+            # contrastive_loss normalizes and compares descriptors in float32.
+            loss = contrastive_loss(descriptors, labels, args.similarity_margin)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            loss_total += loss.item()
+
+    return loss_total / args.steps_per_epoch, updates
+
+
 def train(args, device):
     train_places = _load_training_split(args)
     training_dataset = PlaceDataset(
@@ -111,6 +163,13 @@ def train(args, device):
         pin_memory=device.type == "cuda",
         persistent_workers=False,
         drop_last=True,
+    )
+    batches_per_pass = len(training_loader)
+    if not batches_per_pass:
+        raise RuntimeError("The training data loader produced no batches.")
+    print(
+        f"Training: {batches_per_pass} batches per pass, {args.steps_per_epoch} per epoch "
+        f"({math.ceil(args.steps_per_epoch / batches_per_pass)} passes per epoch)."
     )
 
     model = ResNetDescriptor(
@@ -170,29 +229,7 @@ def train(args, device):
     history = previous_history.get("history", [])
     best_epoch = previous_history.get("best_epoch", start_epoch - 1)
     for epoch in range(start_epoch, args.epochs + 1):
-        # ResNetDescriptor applies its own BN policy to the backbone only.
-        model.train()
-        loss_total, steps = 0.0, 0
-        for images, labels in training_loader:
-            images, labels = prepare_batch(images, labels, device)
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(
-                device_type=device.type,
-                dtype=torch.float16,
-                enabled=device.type == "cuda",
-            ):
-                descriptors = model(images)
-            loss = contrastive_loss(descriptors, labels, args.similarity_margin)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            loss_total += loss.item()
-            steps += 1
-            if steps >= args.steps_per_epoch:
-                break
-
-        if steps == 0:
-            raise RuntimeError("The training data loader produced no batches.")
+        mean_loss, updates = _train_epoch(model, training_loader, optimizer, scaler, device, args)
         metrics = validation_recall_from_manifest(
             model,
             args.split_manifest,
@@ -206,18 +243,19 @@ def train(args, device):
         if improved:
             best_recall = current_recall
             best_epoch = epoch
-        mean_loss = loss_total / steps
         recalls = {f"R@{k}": metrics[f"R@{k}"] for k in RECALL_VALUES}
         history.append(
             {
                 "epoch": epoch,
+                "batches": args.steps_per_epoch,
+                "optimizer_steps": updates,
                 "mean_train_loss": mean_loss,
                 **{f"validation_{name}": value for name, value in recalls.items()},
             }
         )
         print(
             f"Epoch {epoch}/{args.epochs}: loss={mean_loss:.4f}, "
-            f"validation={recalls}"
+            f"optimizer steps={updates}/{args.steps_per_epoch}, validation={recalls}"
         )
         save_checkpoint(
             args.output_dir / "last.pt",
