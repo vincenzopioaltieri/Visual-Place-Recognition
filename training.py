@@ -2,17 +2,18 @@
 
 import hashlib
 import json
+import math
 import random
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from datasets.train_dataset import PlaceDataset, group_gsv_images
+from datasets.train_dataset import PlaceDataset, load_split_manifest
 from datasets.transforms import make_transform
-from evaluation import validation_recall
+from evaluation import RECALL_VALUES, load_validation_pairs, validation_recall_from_manifest
 from models import ResNetDescriptor
-from utils import contrastive_loss, save_checkpoint
+from utils import contrastive_loss, model_config, save_checkpoint, training_config
 
 
 def _restore_rng_state(checkpoint):
@@ -34,50 +35,123 @@ def _write_history(path, data):
     temporary_path.replace(path)
 
 
-def train(args, device):
-    places = group_gsv_images(args.train_dir, args.min_images_per_place)
-    all_ids = sorted(places)
-    if len(all_ids) < 2:
-        raise ValueError("GSV-XS must contain at least two eligible places.")
-    rng = np.random.default_rng(args.seed)
-    shuffled_ids = rng.permutation(all_ids)
-    val_count = max(1, round(len(all_ids) * args.val_fraction))
-    if val_count >= len(all_ids):
-        raise ValueError("The validation split leaves no training places.")
-    validation_ids = sorted(shuffled_ids[:val_count].tolist())
-    training_ids = sorted(shuffled_ids[val_count:].tolist())
+def _load_training_split(args):
+    """Use P1's split and check that P3 will evaluate only held-out images."""
+    train_places, val_places = load_split_manifest(args.split_manifest, args.train_dir)
+    if len(train_places) < args.batch_size:
+        raise ValueError(
+            f"Only {len(train_places)} training places are available, fewer than "
+            f"--batch-size={args.batch_size}."
+        )
+    for places, required in ((train_places, args.images_per_place), (val_places, 2)):
+        minimum = max(args.min_images_per_place, required)
+        for place_id, paths in places.items():
+            if len(paths) < minimum:
+                raise ValueError(f"Place {place_id} needs at least {minimum} images.")
+
+    gallery, queries, pair_ids = load_validation_pairs(args.split_manifest, args.train_dir)
+    if len(pair_ids) != len(val_places) or set(pair_ids) != set(val_places):
+        raise ValueError("Expected one gallery/query pair per validation place.")
+    for pid, reference, query in zip(pair_ids, gallery, queries):
+        paths = val_places[pid]
+        if reference == query or reference not in paths or query not in paths:
+            raise ValueError(f"Invalid gallery/query pair for validation place {pid}.")
+
+    # Match the shared split identifier, even for manifests without a stored checksum.
     split_payload = json.dumps(
-        {"train": training_ids, "validation": validation_ids},
+        {"train": sorted(train_places), "validation": sorted(val_places)},
         separators=(",", ":"),
     )
     args.training_split_hash = hashlib.sha256(split_payload.encode()).hexdigest()
 
-    too_small_train = [
-        place_id
-        for place_id in training_ids
-        if len(places[place_id]) < args.images_per_place
-    ]
-    too_small_validation = [
-        place_id for place_id in validation_ids if len(places[place_id]) < 2
-    ]
-    if too_small_train or too_small_validation:
-        raise ValueError(
-            "Not enough images per place for the requested training/validation "
-            "sampling; lower the minimum-image threshold or adjust "
-            "--images-per-place."
-        )
-    if len(training_ids) < args.batch_size:
-        raise ValueError(
-            f"Only {len(training_ids)} training places are available, fewer than "
-            f"--batch-size={args.batch_size}."
-        )
-
     print(
-        f"GSV-XS split: {len(training_ids)} train places, "
-        f"{len(validation_ids)} validation places; split seed={args.seed}"
+        f"GSV-XS split: {len(train_places)} train places, "
+        f"{len(val_places)} validation places from {args.split_manifest}"
     )
+    return train_places
+
+
+def _build_optimizer(model, args):
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        raise ValueError("--learning-rate must be finite and positive.")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        raise ValueError("--weight-decay must be finite and non-negative.")
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    if not parameters:
+        raise ValueError("No trainable parameters. Choose a trainable head or --ft-strategy.")
+    options = dict(lr=args.learning_rate, weight_decay=args.weight_decay)
+    if args.optimizer == "sgd":
+        return torch.optim.SGD(parameters, momentum=0.9, **options)
+    if args.optimizer == "adam":
+        return torch.optim.Adam(parameters, **options)
+    if args.optimizer == "adamw":
+        return torch.optim.AdamW(parameters, **options)
+    raise ValueError(f"Unknown optimizer: {args.optimizer}")
+
+
+def prepare_batch(images, labels, device):
+    """Map image and label at [p, k] to the same batch index p * K + k."""
+    if images.ndim != 5 or labels.ndim != 2 or images.shape[:2] != labels.shape:
+        raise ValueError(
+            "Expected images [P, K, C, H, W] and labels [P, K] with matching P and K, "
+            f"got {tuple(images.shape)} and {tuple(labels.shape)}."
+        )
+    images = images.flatten(0, 1).to(device, non_blocking=True)
+    labels = labels.flatten().to(device, non_blocking=True)
+    return images, labels
+
+
+def _epoch_batches(loader, steps_per_epoch):
+    """Re-enter the loader to reshuffle and resample views without caching batches."""
+    if steps_per_epoch < 1:
+        raise ValueError("--steps-per-epoch must be positive.")
+    remaining = steps_per_epoch
+    while remaining:
+        before = remaining
+        for batch in loader:
+            yield batch
+            remaining -= 1
+            if remaining == 0:
+                return
+        if remaining == before:
+            raise RuntimeError("The training data loader produced no batches.")
+
+
+def _train_epoch(model, loader, optimizer, scaler, device, args):
+    # ResNetDescriptor applies its own BN policy to the backbone only.
+    model.train()
+    loss_total = 0.0
+    updates = 0
+
+    def count_update(_optimizer, _args, _kwargs):
+        # GradScaler can skip optimizer.step() when gradients are not finite.
+        nonlocal updates
+        updates += 1
+
+    with optimizer.register_step_post_hook(count_update):
+        for images, labels in _epoch_batches(loader, args.steps_per_epoch):
+            images, labels = prepare_batch(images, labels, device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.float16,
+                enabled=device.type == "cuda",
+            ):
+                descriptors = model(images)
+            # contrastive_loss normalizes and compares descriptors in float32.
+            loss = contrastive_loss(descriptors, labels, args.similarity_margin)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            loss_total += loss.item()
+
+    return loss_total / args.steps_per_epoch, updates
+
+
+def train(args, device):
+    train_places = _load_training_split(args)
     training_dataset = PlaceDataset(
-        {place_id: places[place_id] for place_id in training_ids},
+        train_places,
         make_transform(training=True),
         args.images_per_place,
     )
@@ -90,42 +164,37 @@ def train(args, device):
         persistent_workers=False,
         drop_last=True,
     )
+    batches_per_pass = len(training_loader)
+    if not batches_per_pass:
+        raise RuntimeError("The training data loader produced no batches.")
+    print(
+        f"Training: {batches_per_pass} batches per pass, {args.steps_per_epoch} per epoch "
+        f"({math.ceil(args.steps_per_epoch / batches_per_pass)} passes per epoch)."
+    )
 
     model = ResNetDescriptor(
-        "gem",
+        aggregation=args.aggregation,
         pretrained=args.resume is None,
-        backbone_training=args.backbone_training,
+        ft_strategy=args.ft_strategy,
         backbone_name=args.backbone,
+        agg_config=args.agg_config,
     ).to(device)
-    optimizer = torch.optim.SGD(
-        (parameter for parameter in model.parameters() if parameter.requires_grad),
-        lr=args.learning_rate,
-        momentum=0.9,
-        weight_decay=args.weight_decay,
-    )
+    # Initialize data-dependent heads before collecting their trainable parameters.
+    if args.resume is None:
+        model.init_aggregator(training_loader, device)
+    optimizer = _build_optimizer(model, args)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     start_epoch, best_recall = 1, -1.0
-    checkpoint = None
-    if args.resume:
+    if args.resume is not None:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
-        if checkpoint.get("backbone_training") != args.backbone_training:
-            raise ValueError("Resume checkpoint backbone mode does not match --backbone-training.")
-        if checkpoint.get("backbone", "resnet50") != args.backbone:
-            raise ValueError("Resume checkpoint architecture does not match --backbone.")
+        for key, value in model_config(model).items():
+            if checkpoint.get(key) != value:
+                raise ValueError(f"Resume checkpoint has missing or incompatible {key}.")
         if checkpoint.get("similarity_margin") != args.similarity_margin:
             raise ValueError("Resume checkpoint similarity margin does not match --similarity-margin.")
         saved_config = checkpoint.get("training_config")
         if saved_config is not None:
-            current_config = {
-                "batch_size": args.batch_size,
-                "images_per_place": args.images_per_place,
-                "min_images_per_place": args.min_images_per_place,
-                "val_fraction": args.val_fraction,
-                "steps_per_epoch": args.steps_per_epoch,
-                "learning_rate": args.learning_rate,
-                "weight_decay": args.weight_decay,
-                "seed": args.seed,
-            }
+            current_config = training_config(args)
             mismatched = [
                 key
                 for key, value in saved_config.items()
@@ -160,52 +229,33 @@ def train(args, device):
     history = previous_history.get("history", [])
     best_epoch = previous_history.get("best_epoch", start_epoch - 1)
     for epoch in range(start_epoch, args.epochs + 1):
-        model.train()
-        for module in model.modules():
-            if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
-                module.eval()
-        loss_total, steps = 0.0, 0
-        for images, labels in training_loader:
-            images = images.flatten(0, 1).to(device, non_blocking=True)
-            labels = labels.flatten().to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(
-                device_type=device.type,
-                dtype=torch.float16,
-                enabled=device.type == "cuda",
-            ):
-                descriptors = model(images)
-            loss = contrastive_loss(descriptors, labels, args.similarity_margin)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            loss_total += loss.item()
-            steps += 1
-            if steps >= args.steps_per_epoch:
-                break
-
-        if steps == 0:
-            raise RuntimeError("The training data loader produced no batches.")
-        val_recalls = validation_recall(model, places, validation_ids, device, args)
-        current_recall = val_recalls[0]
+        mean_loss, updates = _train_epoch(model, training_loader, optimizer, scaler, device, args)
+        metrics = validation_recall_from_manifest(
+            model,
+            args.split_manifest,
+            args.train_dir,
+            device,
+            batch_size=args.eval_batch_size,
+            num_workers=args.num_workers,
+        )
+        current_recall = metrics["R@1"]
         improved = current_recall >= best_recall
         if improved:
             best_recall = current_recall
             best_epoch = epoch
-        mean_loss = loss_total / steps
+        recalls = {f"R@{k}": metrics[f"R@{k}"] for k in RECALL_VALUES}
         history.append(
             {
                 "epoch": epoch,
+                "batches": args.steps_per_epoch,
+                "optimizer_steps": updates,
                 "mean_train_loss": mean_loss,
-                "validation_R@1": val_recalls[0],
-                "validation_R@5": val_recalls[1],
-                "validation_R@10": val_recalls[2],
-                "validation_R@20": val_recalls[3],
+                **{f"validation_{name}": value for name, value in recalls.items()},
             }
         )
         print(
             f"Epoch {epoch}/{args.epochs}: loss={mean_loss:.4f}, "
-            f"validation R@1/R@5/R@10/R@20={val_recalls}"
+            f"optimizer steps={updates}/{args.steps_per_epoch}, validation={recalls}"
         )
         save_checkpoint(
             args.output_dir / "last.pt",
@@ -229,11 +279,13 @@ def train(args, device):
         _write_history(
             history_path,
             {
-                "backbone_training": args.backbone_training,
-                "backbone": args.backbone,
+                **model_config(model),
+                "training_split_hash": args.training_split_hash,
+                "split_manifest": str(args.split_manifest),
                 "similarity_margin": args.similarity_margin,
                 "training_args": {
                     "epochs": args.epochs,
+                    "optimizer": args.optimizer,
                     "steps_per_epoch": args.steps_per_epoch,
                     "batch_size_places": args.batch_size,
                     "images_per_place": args.images_per_place,
