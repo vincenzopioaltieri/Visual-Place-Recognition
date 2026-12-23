@@ -241,7 +241,7 @@ def test_validation_and_error_handling(monkeypatch):
             pretrained=False, aggregation="avg", agg_config={"in_channels": 128}
         )
     with pytest.raises(NotImplementedError):
-        ResNetDescriptor(pretrained=False, aggregation="gem")
+        ResNetDescriptor(pretrained=False, aggregation="netvlad")
     with pytest.raises(TypeError):
         register_aggregator("bad", object)  # type: ignore[arg-type]
 
