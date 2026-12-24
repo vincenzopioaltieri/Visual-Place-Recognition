@@ -13,20 +13,42 @@ from datasets.train_dataset import PlaceDataset, load_split_manifest
 from datasets.transforms import make_transform
 from evaluation import RECALL_VALUES, load_validation_pairs, validation_recall_from_manifest
 from models import ResNetDescriptor
-from utils import contrastive_loss, model_config, save_checkpoint, training_config
+from utils import LOSS_TYPE, contrastive_loss, model_config, save_checkpoint, training_config
 
 
-def _restore_rng_state(checkpoint):
-    if "python_rng_state" in checkpoint:
-        random.setstate(checkpoint["python_rng_state"])
-    if "numpy_rng_state" in checkpoint:
-        np.random.set_state(checkpoint["numpy_rng_state"])
-    if "torch_rng_state" in checkpoint:
-        torch.set_rng_state(checkpoint["torch_rng_state"].cpu())
-    if torch.cuda.is_available() and "cuda_rng_state" in checkpoint:
-        torch.cuda.set_rng_state_all(
-            [state.cpu() for state in checkpoint["cuda_rng_state"]]
-        )
+def _restore_scaler_state(checkpoint, scaler):
+    saved_scaler = checkpoint.get("scaler_state_dict")
+    if not isinstance(saved_scaler, dict):
+        raise ValueError("Resume checkpoint has a missing or invalid scaler_state_dict.")
+
+    if scaler.is_enabled():
+        if not saved_scaler:
+            raise ValueError("Empty scaler_state_dict with AMP enabled.")
+        # load_state_dict can update the scale before detecting a missing field.
+        missing = [key for key in scaler.state_dict() if key not in saved_scaler]
+        if missing:
+            raise ValueError("Missing scaler_state_dict fields: " + ", ".join(missing))
+        scaler.load_state_dict(saved_scaler)
+
+
+def _restore_rng_state(checkpoint, device):
+    required_keys = ["python_rng_state", "numpy_rng_state", "torch_rng_state"]
+    for key in required_keys:
+        if key not in checkpoint:
+            raise ValueError(f"Missing RNG state: {key}")
+
+    cuda_states = None
+    if device.type == "cuda":
+        cuda_states = checkpoint.get("cuda_rng_state")
+        if not cuda_states:
+            raise ValueError("Missing or empty CUDA RNG state (cuda_rng_state).")
+        cuda_states = [state.cpu() for state in cuda_states]
+
+    random.setstate(checkpoint["python_rng_state"])
+    np.random.set_state(checkpoint["numpy_rng_state"])
+    torch.set_rng_state(checkpoint["torch_rng_state"].cpu())
+    if cuda_states is not None:
+        torch.cuda.set_rng_state_all(cuda_states)
 
 
 def _write_history(path, data):
@@ -148,6 +170,80 @@ def _train_epoch(model, loader, optimizer, scaler, device, args):
     return loss_total / args.steps_per_epoch, updates
 
 
+def _validate_training_config(saved_config, current_config):
+    """Check all settings required to continue the same training run."""
+    if not isinstance(saved_config, dict) or not saved_config:
+        raise ValueError("Resume checkpoint has a missing or invalid training_config.")
+
+    mismatched = [
+        key
+        for key, value in current_config.items()
+        if saved_config.get(key) != value
+    ]
+    # Also reject settings from the checkpoint that this run does not recognize.
+    mismatched.extend(str(key) for key in saved_config if key not in current_config)
+    if mismatched:
+        raise ValueError(
+            "Resume checkpoint training settings do not match: " + ", ".join(mismatched)
+        )
+
+
+def _resume_start_epoch(checkpoint, total_epochs):
+    """Return the next epoch after the last completed one."""
+    saved_epoch = checkpoint.get("epoch")
+    # bool is a subclass of int, but True is not a valid epoch number.
+    if isinstance(saved_epoch, bool) or not isinstance(saved_epoch, int) or saved_epoch <= 0:
+        raise ValueError("Resume checkpoint must contain a positive integer epoch.")
+    if saved_epoch >= total_epochs:
+        raise ValueError(
+            f"Checkpoint already completed epoch {saved_epoch}. "
+            f"Set --epochs to at least {saved_epoch + 1} to resume."
+        )
+    return saved_epoch + 1
+
+
+def _resume_best_recall(checkpoint):
+    """Read the best validation Recall@1 as a percentage before restoring state."""
+    value = checkpoint.get("best_validation_recall_at_1")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0 <= value <= 100
+    ):
+        raise ValueError(
+            "Resume checkpoint must contain a finite best_validation_recall_at_1 in [0, 100]."
+        )
+    return value
+
+
+def _resume_best_epoch(checkpoint, previous_history):
+    """Prefer the checkpoint. Older saves only recorded the best score."""
+    best_epoch = checkpoint.get("best_epoch")
+    if best_epoch is not None:
+        if (
+            isinstance(best_epoch, bool)
+            or not isinstance(best_epoch, int)
+            or not 1 <= best_epoch <= checkpoint["epoch"]
+        ):
+            raise ValueError("Resume best_epoch must be an integer from 1 to the saved epoch.")
+        return best_epoch
+
+    # An old checkpoint alone cannot date the best score after the first epoch.
+    if checkpoint["epoch"] == 1:
+        return 1
+    if previous_history.get("training_split_hash") != checkpoint["training_split_hash"]:
+        return None
+    # The trainer keeps the latest epoch in a tie. Never use later log entries.
+    return max(
+        (
+            row["epoch"] for row in previous_history.get("history", [])
+            if 1 <= row["epoch"] <= checkpoint["epoch"]
+            and row["validation_R@1"] == checkpoint["best_validation_recall_at_1"]
+        ),
+        default=None,
+    )
+
+
 def train(args, device):
     train_places = _load_training_split(args)
     training_dataset = PlaceDataset(
@@ -184,50 +280,50 @@ def train(args, device):
         model.init_aggregator(training_loader, device)
     optimizer = _build_optimizer(model, args)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-    start_epoch, best_recall = 1, -1.0
+    start_epoch, best_recall, best_epoch = 1, -1.0, None
+    history_path = args.output_dir / "training_history.json"
+    previous_history = {}
     if args.resume is not None:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+        start_epoch = _resume_start_epoch(checkpoint, args.epochs)
+        best_recall = _resume_best_recall(checkpoint)
         for key, value in model_config(model).items():
             if checkpoint.get(key) != value:
                 raise ValueError(f"Resume checkpoint has missing or incompatible {key}.")
+        if checkpoint.get("loss_type") != LOSS_TYPE:
+            raise ValueError(f"Missing or incompatible loss_type. Expected {LOSS_TYPE!r}.")
         if checkpoint.get("similarity_margin") != args.similarity_margin:
             raise ValueError("Resume checkpoint similarity margin does not match --similarity-margin.")
-        saved_config = checkpoint.get("training_config")
-        if saved_config is not None:
-            current_config = training_config(args)
-            mismatched = [
-                key
-                for key, value in saved_config.items()
-                if current_config.get(key) != value
-            ]
-            if mismatched:
-                raise ValueError(
-                    "Resume checkpoint training settings do not match: "
-                    + ", ".join(mismatched)
-                )
+        _validate_training_config(checkpoint.get("training_config"), training_config(args))
         saved_split_hash = checkpoint.get("training_split_hash")
-        if saved_split_hash and saved_split_hash != args.training_split_hash:
+        if saved_split_hash != args.training_split_hash:
             raise ValueError(
-                "Resume checkpoint was created with a different GSV-XS place split."
+                "Resume checkpoint has a missing or incompatible training_split_hash."
             )
+        if "scheduler_state_dict" not in checkpoint:
+            raise ValueError("Missing scheduler_state_dict in resume checkpoint.")
+        if checkpoint.get("scheduler_state_dict") is not None:
+            raise ValueError(
+                "Cannot restore scheduler_state_dict: this trainer uses a constant learning rate."
+            )
+        same_directory = args.resume.resolve().parent == args.output_dir.resolve()
+        if same_directory and history_path.is_file():
+            saved_log = json.loads(history_path.read_text())
+            if saved_log.get("training_split_hash") == saved_split_hash:
+                previous_history = saved_log
+        best_epoch = _resume_best_epoch(checkpoint, previous_history)
+        _restore_scaler_state(checkpoint, scaler)
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        if "scaler_state_dict" in checkpoint:
-            scaler.load_state_dict(checkpoint["scaler_state_dict"])
-        start_epoch = checkpoint["epoch"] + 1
-        best_recall = checkpoint["best_validation_recall_at_1"]
-        _restore_rng_state(checkpoint)
+        _restore_rng_state(checkpoint, device)
         print(f"Resuming at epoch {start_epoch} from {args.resume}")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    history_path = args.output_dir / "training_history.json"
-    previous_history = (
-        json.loads(history_path.read_text())
-        if args.resume and history_path.is_file()
-        else {}
-    )
-    history = previous_history.get("history", [])
-    best_epoch = previous_history.get("best_epoch", start_epoch - 1)
+    # Keep the checkpoint epoch. Later epochs will be computed again.
+    history = [
+        row for row in previous_history.get("history", [])
+        if row["epoch"] < start_epoch
+    ]
     for epoch in range(start_epoch, args.epochs + 1):
         mean_loss, updates = _train_epoch(model, training_loader, optimizer, scaler, device, args)
         metrics = validation_recall_from_manifest(
@@ -265,6 +361,7 @@ def train(args, device):
             epoch,
             best_recall,
             args,
+            best_epoch=best_epoch,
         )
         if improved:
             save_checkpoint(
@@ -275,6 +372,7 @@ def train(args, device):
                 epoch,
                 best_recall,
                 args,
+                best_epoch=best_epoch,
             )
         _write_history(
             history_path,

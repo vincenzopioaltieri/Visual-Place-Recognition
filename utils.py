@@ -9,6 +9,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+LOSS_TYPE = "cosine_contrastive"
+
+
 def seed_everything(seed):
     """Set seed for reproducibility across common Python ML libraries."""
     random.seed(seed)
@@ -85,7 +88,9 @@ def training_config(args):
     }
 
 
-def save_checkpoint(path, model, optimizer, scaler, epoch, best_recall, args, *, scheduler=None):
+def save_checkpoint(
+    path, model, optimizer, scaler, epoch, best_recall, args, *, best_epoch=None, scheduler=None
+):
     """Write a C03 snapshot without replacing a valid file on serialization failure."""
     path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
@@ -94,10 +99,11 @@ def save_checkpoint(path, model, optimizer, scaler, epoch, best_recall, args, *,
         "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
         "scaler_state_dict": scaler.state_dict(),
         "epoch": epoch,
+        "best_epoch": best_epoch,
         "best_validation_recall_at_1": best_recall,
         "seed": args.seed,
         **model_config(model),
-        "loss_type": "cosine_contrastive",
+        "loss_type": LOSS_TYPE,
         "similarity_margin": args.similarity_margin,
         "training_split_hash": args.training_split_hash,
         "training_config": training_config(args),
