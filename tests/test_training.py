@@ -10,6 +10,7 @@ import pytest
 import torch
 from PIL import Image
 from torch import nn
+from torchvision.transforms import ToTensor
 
 import evaluation
 import training
@@ -661,3 +662,82 @@ def test_tracking_failure_keeps_local_results(experiment, offline_resnet, monkey
     assert (args.output_dir / "best.pt").is_file()
     if failure == "log":
         remote.finish.assert_called_once()
+
+
+def test_resume_counts_real_updates_across_short_loader(tmp_path, offline_resnet, monkeypatch):
+    """Three batches per pass, eight per epoch, one skipped update after restart."""
+    # Encode the place in the red channel so alignment is observable even after shuffling.
+    places = {}
+    for pid in range(8):
+        views = []
+        for view in range(2):
+            path = tmp_path / f"{view}@{pid}@.png"
+            Image.new("RGB", (32, 32), (pid * 30, view * 50, 80)).save(path)
+            views.append(path)
+        places[str(pid)] = views
+    manifest = tmp_path / "split.json"
+    train_places = {str(i): places[str(i)] for i in range(6)}
+    save_split_manifest(
+        manifest, train_places, {"6": places["6"], "7": places["7"]}, tmp_path,
+        min_images_per_place=2, val_fraction=0.25,
+    )
+    args = parse_args([
+        "--mode", "train", "--train-dir", str(tmp_path), "--split-manifest", str(manifest),
+        "--output-dir", str(tmp_path / "run"), "--num-workers", "0", "--optimizer", "adam",
+        "--batch-size", "2", "--images-per-place", "2", "--min-images-per-place", "2",
+        "--epochs", "1", "--steps-per-epoch", "8",
+    ])
+    monkeypatch.setattr(training, "make_transform", lambda training: ToTensor())
+    prepare = training.prepare_batch
+    batches = []
+
+    def check_alignment(images, labels, device):
+        flat, ids = prepare(images, labels, device)
+        assert tuple(flat.shape) == (4, 3, 32, 32)
+        assert torch.equal((flat[:, 0, 0, 0] * 255).round().long(), ids * 30)
+        batches.append(ids.tolist())
+        return flat, ids
+
+    monkeypatch.setattr(training, "prepare_batch", check_alignment)
+
+    # Exercise the real scaler on CPU. Only the first batch after resume overflows.
+    class TestScaler(torch.amp.GradScaler):
+        def __init__(self, device, enabled):
+            super().__init__("cpu", init_scale=2.0)
+
+        def step(self, optimizer):
+            if len(batches) == 9:
+                param = next(p for p in optimizer.param_groups[0]["params"] if p.grad is not None)
+                param.grad.fill_(float("inf"))
+            return super().step(optimizer)
+
+    monkeypatch.setattr(torch.amp, "GradScaler", TestScaler)
+    scores = iter([80.0, 65.0])
+    monkeypatch.setattr(
+        training, "validation_recall_from_manifest",
+        lambda *a, **kw: {"R@1": next(scores), "R@5": 90.0, "R@10": 95.0, "R@20": 100.0},
+    )
+    seed_everything(args.seed)
+    training.train(args, torch.device("cpu"))
+    assert len(batches) == 8
+    path = args.output_dir / "training_history.json"
+    first = json.loads(path.read_text())
+    args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+
+    log = json.loads(path.read_text())
+    rows = log["history"]
+    assert log["run_id"] == first["run_id"]
+    assert rows[:1] == first["history"]
+    assert len(batches) == 16
+    assert [(r["epoch"], r["batches"], r["optimizer_steps"]) for r in rows] == [(1, 8, 8), (2, 8, 7)]
+    assert [r["validation_R@1"] for r in rows] == [80.0, 65.0]
+    assert all(np.isfinite(r["mean_train_loss"]) for r in rows)
+    for name, epoch, steps in [("best.pt", 1, 8), ("last.pt", 2, 15)]:
+        ckpt = torch.load(args.output_dir / name, map_location="cpu", weights_only=False)
+        assert ckpt["run_id"] == log["run_id"]
+        assert ckpt["epoch"] == epoch
+        assert ckpt["best_epoch"] == log["best_epoch"] == 1
+        states = ckpt["optimizer_state_dict"]["state"]
+        assert states and {s["step"].item() for s in states.values()} == {steps}
