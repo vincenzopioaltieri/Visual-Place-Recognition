@@ -112,6 +112,8 @@ def save_checkpoint(
         "torch_rng_state": torch.get_rng_state(),
         "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
     }
+    if getattr(args, "run_id", None) is not None:
+        checkpoint["run_id"] = args.run_id
     if getattr(args, "wandb_run_id", None) is not None:
         checkpoint["wandb_run_id"] = args.wandb_run_id
 

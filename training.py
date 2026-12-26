@@ -4,6 +4,9 @@ import hashlib
 import json
 import math
 import random
+import warnings
+from contextlib import contextmanager
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -53,8 +56,37 @@ def _restore_rng_state(checkpoint, device):
 
 def _write_history(path, data):
     temporary_path = path.with_suffix(".tmp")
-    temporary_path.write_text(json.dumps(data, indent=2) + "\n")
+    temporary_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     temporary_path.replace(path)
+
+
+@contextmanager
+def _wandb_run(args, config):
+    """Keep the local log usable without the optional SDK, credentials or network."""
+    run = None
+    if args.wandb:
+        try:
+            import wandb
+
+            run = wandb.init(
+                project="polito-aml26-vpr",
+                id=args.wandb_run_id or args.run_id,
+                resume="allow",
+                config=config,
+                dir=str(args.output_dir),
+                settings=wandb.Settings(init_timeout=15),
+            )
+            args.wandb_run_id = run.id
+        except Exception as exc:
+            warnings.warn(f"W&B unavailable ({exc}). Continuing with local logging only.")
+    try:
+        yield run
+    finally:
+        if run is not None:
+            try:
+                run.finish()
+            except Exception as exc:
+                warnings.warn(f"Could not finish W&B run ({exc}). Local results are saved separately.")
 
 
 def _load_training_split(args):
@@ -245,6 +277,19 @@ def _resume_best_epoch(checkpoint, previous_history):
 
 
 def train(args, device):
+    history_path = args.output_dir / "training_history.json"
+    same_directory = False
+    if args.resume is not None:
+        same_directory = args.resume.resolve().parent == args.output_dir.resolve()
+        if not same_directory:
+            # A different destination may contain notes, but never replace another run.
+            for path in (history_path, args.output_dir / "last.pt", args.output_dir / "best.pt"):
+                if path.exists():
+                    raise ValueError(
+                        f"Cannot resume into {args.output_dir}: {path.name} already exists. "
+                        "Use the checkpoint directory or a new --output-dir."
+                    )
+
     train_places = _load_training_split(args)
     training_dataset = PlaceDataset(
         train_places,
@@ -281,8 +326,8 @@ def train(args, device):
     optimizer = _build_optimizer(model, args)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     start_epoch, best_recall, best_epoch = 1, -1.0, None
-    history_path = args.output_dir / "training_history.json"
     previous_history = {}
+    checkpoint = {}
     if args.resume is not None:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
         start_epoch = _resume_start_epoch(checkpoint, args.epochs)
@@ -306,11 +351,16 @@ def train(args, device):
             raise ValueError(
                 "Cannot restore scheduler_state_dict: this trainer uses a constant learning rate."
             )
-        same_directory = args.resume.resolve().parent == args.output_dir.resolve()
         if same_directory and history_path.is_file():
-            saved_log = json.loads(history_path.read_text())
-            if saved_log.get("training_split_hash") == saved_split_hash:
-                previous_history = saved_log
+            saved_log = json.loads(history_path.read_text(encoding="utf-8"))
+            # Two independent runs can use the same split. Older logs and checkpoints lack run_id.
+            if saved_log.get("run_id") != checkpoint.get("run_id"):
+                raise ValueError(
+                    "History run_id differs from the checkpoint. Use a separate --output-dir."
+                )
+            if saved_log.get("training_split_hash") != saved_split_hash:
+                raise ValueError("History training_split_hash differs from the checkpoint.")
+            previous_history = saved_log
         best_epoch = _resume_best_epoch(checkpoint, previous_history)
         _restore_scaler_state(checkpoint, scaler)
         model.load_state_dict(checkpoint["model_state_dict"])
@@ -319,80 +369,77 @@ def train(args, device):
         print(f"Resuming at epoch {start_epoch} from {args.resume}")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    # UUID generation is independent of the seeded training RNGs.
+    args.run_id = checkpoint.get("run_id") or uuid4().hex
+    args.wandb_run_id = checkpoint.get("wandb_run_id")
+    del checkpoint
+    print(f"Run {args.run_id} | history: {history_path}")
+    # Keep the existing batch_size_places field for readers of earlier logs.
+    settings = training_config(args)
+    settings["batch_size_places"] = settings.pop("batch_size")
+    config = {
+        **model_config(model),
+        "training_split_hash": args.training_split_hash,
+        "loss_type": LOSS_TYPE,
+        "similarity_margin": args.similarity_margin,
+        "training_args": settings,
+    }
     # Keep the checkpoint epoch. Later epochs will be computed again.
     history = [
         row for row in previous_history.get("history", [])
         if row["epoch"] < start_epoch
     ]
-    for epoch in range(start_epoch, args.epochs + 1):
-        mean_loss, updates = _train_epoch(model, training_loader, optimizer, scaler, device, args)
-        metrics = validation_recall_from_manifest(
-            model,
-            args.split_manifest,
-            args.train_dir,
-            device,
-            batch_size=args.eval_batch_size,
-            num_workers=args.num_workers,
-        )
-        current_recall = metrics["R@1"]
-        improved = current_recall >= best_recall
-        if improved:
-            best_recall = current_recall
-            best_epoch = epoch
-        recalls = {f"R@{k}": metrics[f"R@{k}"] for k in RECALL_VALUES}
-        history.append(
-            {
+    with _wandb_run(args, config) as run:
+        log = {
+            **config,
+            "training_args": {**settings, "epochs": args.epochs},
+            "split_manifest": str(args.split_manifest),
+            "run_id": args.run_id,
+            "wandb_run_id": args.wandb_run_id,
+            "history": history,
+        }
+        for epoch in range(start_epoch, args.epochs + 1):
+            mean_loss, updates = _train_epoch(model, training_loader, optimizer, scaler, device, args)
+            metrics = validation_recall_from_manifest(
+                model,
+                args.split_manifest,
+                args.train_dir,
+                device,
+                batch_size=args.eval_batch_size,
+                num_workers=args.num_workers,
+            )
+            current_recall = metrics["R@1"]
+            improved = current_recall >= best_recall
+            if improved:
+                best_recall = current_recall
+                best_epoch = epoch
+            recalls = {f"R@{k}": metrics[f"R@{k}"] for k in RECALL_VALUES}
+            row = {
                 "epoch": epoch,
                 "batches": args.steps_per_epoch,
                 "optimizer_steps": updates,
                 "mean_train_loss": mean_loss,
                 **{f"validation_{name}": value for name, value in recalls.items()},
             }
-        )
-        print(
-            f"Epoch {epoch}/{args.epochs}: loss={mean_loss:.4f}, "
-            f"optimizer steps={updates}/{args.steps_per_epoch}, validation={recalls}"
-        )
-        save_checkpoint(
-            args.output_dir / "last.pt",
-            model,
-            optimizer,
-            scaler,
-            epoch,
-            best_recall,
-            args,
-            best_epoch=best_epoch,
-        )
-        if improved:
-            save_checkpoint(
-                args.output_dir / "best.pt",
-                model,
-                optimizer,
-                scaler,
-                epoch,
-                best_recall,
-                args,
-                best_epoch=best_epoch,
+            history.append(row)
+            print(
+                f"Epoch {epoch}/{args.epochs}: loss={mean_loss:.4f}, "
+                f"optimizer steps={updates}/{args.steps_per_epoch}, validation={recalls}"
             )
-        _write_history(
-            history_path,
-            {
-                **model_config(model),
-                "training_split_hash": args.training_split_hash,
-                "split_manifest": str(args.split_manifest),
-                "similarity_margin": args.similarity_margin,
-                "training_args": {
-                    "epochs": args.epochs,
-                    "optimizer": args.optimizer,
-                    "steps_per_epoch": args.steps_per_epoch,
-                    "batch_size_places": args.batch_size,
-                    "images_per_place": args.images_per_place,
-                    "learning_rate": args.learning_rate,
-                    "weight_decay": args.weight_decay,
-                    "seed": args.seed,
-                },
-                "history": history,
-                "best_epoch": best_epoch,
-                "best_validation_R@1": best_recall,
-            },
-        )
+            filenames = ("last.pt", "best.pt") if improved else ("last.pt",)
+            for filename in filenames:
+                save_checkpoint(
+                    args.output_dir / filename, model, optimizer, scaler, epoch,
+                    best_recall, args, best_epoch=best_epoch,
+                )
+            log["best_epoch"] = best_epoch
+            log["best_validation_R@1"] = best_recall
+            _write_history(history_path, log)
+
+            # A network or SDK failure must not discard an epoch or abort training.
+            if run is not None:
+                try:
+                    run.log(dict(row))
+                except Exception as exc:
+                    warnings.warn(f"W&B logging failed ({exc}). Continuing with local logging only.")
+                    run = None

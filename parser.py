@@ -76,6 +76,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("--resume", type=Path, help="checkpoint to resume training from")
     parser.add_argument(
+        "--wandb",
+        action="store_true",
+        help="also log training to Weights & Biases (optional, local JSON is always saved)",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,

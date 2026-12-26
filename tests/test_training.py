@@ -1,7 +1,9 @@
 """Offline integration checks for the shared split, model factory and initialization."""
 
 import json
+import sys
 from copy import copy
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -224,7 +226,31 @@ def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, 
     assert [row["optimizer_steps"] for row in history["history"]] == [1, 1]
 
 
-def test_resume_preserves_best_epoch_without_history(experiment, offline_resnet, monkeypatch, tmp_path):
+@pytest.mark.parametrize("filename", ["last.pt", "best.pt", "training_history.json"])
+def test_resume_protects_results_in_another_directory(experiment, offline_resnet, tmp_path, filename):
+    args, _ = experiment
+    device = torch.device("cpu")
+    training.train(args, device)
+    args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
+    args.output_dir = tmp_path / "other_run"
+    args.output_dir.mkdir()
+    existing = args.output_dir / filename
+    existing.write_bytes(b"previous result")
+
+    with pytest.raises(ValueError, match="already exists") as error:
+        training.train(args, device)
+
+    assert filename in str(error.value)
+    assert list(args.output_dir.iterdir()) == [existing]
+    assert existing.read_bytes() == b"previous result"
+    assert offline_resnet == [True]  # Failed before constructing the second model.
+
+
+@pytest.mark.parametrize("with_notes", [False, True])
+def test_resume_preserves_best_epoch_without_history(
+    experiment, offline_resnet, monkeypatch, tmp_path, with_notes
+):
     args, _ = experiment
     recalls = iter([80.0, 65.0, 70.0])
     monkeypatch.setattr(
@@ -234,13 +260,21 @@ def test_resume_preserves_best_epoch_without_history(experiment, offline_resnet,
     args.epochs = 2
     training.train(args, torch.device("cpu"))
 
+    original_id = args.run_id
     args.resume = args.output_dir / "last.pt"
     args.output_dir = tmp_path / "fresh"
+    notes = args.output_dir / "notes.txt"
+    if with_notes:
+        args.output_dir.mkdir()
+        notes.write_text("Keep these notes")
     args.epochs = 3
     training.train(args, torch.device("cpu"))
 
+    if with_notes:
+        assert notes.read_text() == "Keep these notes"
     last = torch.load(args.output_dir / "last.pt", map_location="cpu", weights_only=False)
     history = json.loads((args.output_dir / "training_history.json").read_text())
+    assert history["run_id"] == last["run_id"] == original_id
     assert last["epoch"] == 3
     assert [row["epoch"] for row in history["history"]] == [3]
     assert last["best_epoch"] == history["best_epoch"] == 1
@@ -545,3 +579,85 @@ def test_resume_matches_uninterrupted_training_on_cpu(experiment, offline_resnet
     resumed_log = json.loads((interrupted / "training_history.json").read_text())
     assert [row["epoch"] for row in resumed_log["history"]] == [1, 2]
     assert resumed_log["history"] == expected_log["history"]
+    assert expected_log["run_id"] != resumed_log["run_id"]
+    assert resumed_log["run_id"] == resumed["run_id"]
+    assert resumed_log["wandb_run_id"] is None
+    assert "wandb_run_id" not in resumed
+
+
+def test_logging_resumes_offline_and_protects_unrelated_runs(experiment, offline_resnet, monkeypatch):
+    args, manifest = experiment
+    sdk = Mock()
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    device = torch.device("cpu")
+    training.train(args, device)
+    path = args.output_dir / "training_history.json"
+    first = json.loads(path.read_text())
+    args.epochs = 2
+    args.resume = args.output_dir / "last.pt"
+    training.train(args, device)
+    log = json.loads(path.read_text())
+    sdk.init.assert_not_called()
+    assert log["run_id"] == first["run_id"]
+    assert log["history"][:1] == first["history"]
+    assert log["training_split_hash"] == manifest["sha256"]
+    assert log["training_args"]["epochs"] == 2
+    assert log["training_args"]["batch_size_places"] == 2
+    assert log["loss_type"] == "cosine_contrastive"
+
+    args.epochs = 3
+    for key in ("run_id", "training_split_hash"):
+        other = {**log, key: "unrelated"}
+        path.write_text(json.dumps(other))
+        with pytest.raises(ValueError, match=key):
+            training.train(args, device)
+        assert json.loads(path.read_text()) == other
+
+
+def test_opt_in_tracker_reuses_remote_id_and_logs_after_local_save(
+    experiment, offline_resnet, monkeypatch
+):
+    args, _ = experiment
+    args.wandb = True
+    sdk = Mock()
+    remote = sdk.init.return_value
+    remote.id = "remote-id"
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    path = args.output_dir / "training_history.json"
+    rows_on_disk = []
+
+    def observe_local_write(row):
+        rows_on_disk.append(json.loads(path.read_text())["history"][-1])
+
+    remote.log.side_effect = observe_local_write
+    training.train(args, torch.device("cpu"))
+    args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+    log = json.loads(path.read_text())
+    assert [call.kwargs["id"] for call in sdk.init.call_args_list] == [log["run_id"], "remote-id"]
+    assert log["wandb_run_id"] == "remote-id"
+    assert rows_on_disk == log["history"] == [call.args[0] for call in remote.log.call_args_list]
+    assert remote.finish.call_count == 2
+
+
+@pytest.mark.parametrize("failure", ["missing", "init", "log"])
+def test_tracking_failure_keeps_local_results(experiment, offline_resnet, monkeypatch, failure):
+    args, _ = experiment
+    args.wandb = True
+    sdk = Mock()
+    remote = sdk.init.return_value
+    remote.id = "remote-id"
+    monkeypatch.setitem(sys.modules, "wandb", None if failure == "missing" else sdk)
+    if failure == "init":
+        sdk.init.side_effect = ConnectionError("offline")
+    if failure == "log":
+        remote.log.side_effect = ConnectionError("offline")
+    with pytest.warns(UserWarning, match="W&B"):
+        training.train(args, torch.device("cpu"))
+    log = json.loads((args.output_dir / "training_history.json").read_text())
+    assert log["history"][0]["epoch"] == 1
+    assert (args.output_dir / "last.pt").is_file()
+    assert (args.output_dir / "best.pt").is_file()
+    if failure == "log":
+        remote.finish.assert_called_once()
