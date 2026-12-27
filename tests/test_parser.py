@@ -7,6 +7,11 @@ import pytest
 from parser import parse_args
 
 
+def test_training_tracking_is_opt_in():
+    assert not parse_args(["--mode", "train"]).wandb
+    assert parse_args(["--mode", "train", "--wandb"]).wandb
+
+
 def test_training_defaults():
     args = parse_args(["--mode", "train"])
 

@@ -17,6 +17,9 @@ dependencies = [
     "torchvision>=0.17",
 ]
 
+[project.optional-dependencies]
+logging = ["wandb>=0.17"]
+
 [project.scripts]
 vpr-project = "main:main"
 

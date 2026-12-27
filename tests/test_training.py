@@ -1,12 +1,16 @@
 """Offline integration checks for the shared split, model factory and initialization."""
 
 import json
+import sys
+from copy import copy
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 from torch import nn
+from torchvision.transforms import ToTensor
 
 import evaluation
 import training
@@ -15,6 +19,7 @@ from main import model_from_checkpoint
 from models import resnet
 from models.aggregators import AGGREGATOR_REGISTRY
 from parser import parse_args
+from utils import seed_everything
 
 
 @pytest.fixture
@@ -177,9 +182,9 @@ def test_requested_optimizer_uses_only_trainable_parameters(name, cls):
     assert optimizer.param_groups[0]["params"] == [model.weight]
 
 
-def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, monkeypatch):
+@pytest.mark.parametrize("resume", [False, True], ids=["continuous", "resumed"])
+def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, monkeypatch, resume):
     args, manifest = experiment
-    args.epochs = 2
     # R@5 improves while R@1 gets worse in the second epoch.
     metrics = iter([
         {"R@1": 80.0, "R@5": 90.0, "R@10": 95.0, "R@20": 100.0},
@@ -188,11 +193,17 @@ def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, 
     monkeypatch.setattr(
         training, "validation_recall_from_manifest", lambda *a, **kw: next(metrics)
     )
+    if resume:
+        args.epochs = 1
+        training.train(args, torch.device("cpu"))
+        args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
     training.train(args, torch.device("cpu"))
 
     for filename, epoch in (("last.pt", 2), ("best.pt", 1)):
         checkpoint = torch.load(args.output_dir / filename, map_location="cpu", weights_only=False)
         assert checkpoint["epoch"] == epoch
+        assert checkpoint["best_epoch"] == 1
         assert checkpoint["best_validation_recall_at_1"] == 80.0
         assert checkpoint["model_state_dict"]
         assert checkpoint["optimizer_state_dict"]["state"]
@@ -214,6 +225,119 @@ def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, 
     history = json.loads((args.output_dir / "training_history.json").read_text())
     assert history["best_epoch"] == 1
     assert [row["optimizer_steps"] for row in history["history"]] == [1, 1]
+
+
+@pytest.mark.parametrize("filename", ["last.pt", "best.pt", "training_history.json"])
+def test_resume_protects_results_in_another_directory(experiment, offline_resnet, tmp_path, filename):
+    args, _ = experiment
+    device = torch.device("cpu")
+    training.train(args, device)
+    args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
+    args.output_dir = tmp_path / "other_run"
+    args.output_dir.mkdir()
+    existing = args.output_dir / filename
+    existing.write_bytes(b"previous result")
+
+    with pytest.raises(ValueError, match="already exists") as error:
+        training.train(args, device)
+
+    assert filename in str(error.value)
+    assert list(args.output_dir.iterdir()) == [existing]
+    assert existing.read_bytes() == b"previous result"
+    assert offline_resnet == [True]  # Failed before constructing the second model.
+
+
+@pytest.mark.parametrize("with_notes", [False, True])
+def test_resume_preserves_best_epoch_without_history(
+    experiment, offline_resnet, monkeypatch, tmp_path, with_notes
+):
+    args, _ = experiment
+    recalls = iter([80.0, 65.0, 70.0])
+    monkeypatch.setattr(
+        training, "validation_recall_from_manifest",
+        lambda *a, **kw: {"R@1": next(recalls), "R@5": 90.0, "R@10": 95.0, "R@20": 100.0},
+    )
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+
+    original_id = args.run_id
+    args.resume = args.output_dir / "last.pt"
+    args.output_dir = tmp_path / "fresh"
+    notes = args.output_dir / "notes.txt"
+    if with_notes:
+        args.output_dir.mkdir()
+        notes.write_text("Keep these notes")
+    args.epochs = 3
+    training.train(args, torch.device("cpu"))
+
+    if with_notes:
+        assert notes.read_text() == "Keep these notes"
+    last = torch.load(args.output_dir / "last.pt", map_location="cpu", weights_only=False)
+    history = json.loads((args.output_dir / "training_history.json").read_text())
+    assert history["run_id"] == last["run_id"] == original_id
+    assert last["epoch"] == 3
+    assert [row["epoch"] for row in history["history"]] == [3]
+    assert last["best_epoch"] == history["best_epoch"] == 1
+    assert last["best_validation_recall_at_1"] == history["best_validation_R@1"] == 80.0
+
+
+@pytest.mark.parametrize(
+    "original, replayed",
+    [
+        ([80.0, 65.0, 72.0], [60.0, 70.0]),
+        ([65.0, 80.0, 72.0], [85.0]),
+    ],
+)
+def test_resume_from_best_replaces_later_epochs(
+    experiment, offline_resnet, monkeypatch, original, replayed
+):
+    args, _ = experiment
+    scores = iter(original + replayed)
+    monkeypatch.setattr(
+        training, "validation_recall_from_manifest",
+        lambda *a, **kw: {"R@1": next(scores), "R@5": 90.0, "R@10": 95.0, "R@20": 100.0},
+    )
+    args.epochs = 3
+    training.train(args, torch.device("cpu"))
+    path = args.output_dir / "training_history.json"
+    before = json.loads(path.read_text())
+    saved_epoch = before["best_epoch"]
+
+    args.resume = args.output_dir / "best.pt"
+    training.train(args, torch.device("cpu"))
+    after = json.loads(path.read_text())
+    rows = after["history"]
+    expected = original[:saved_epoch] + replayed
+    assert [row["epoch"] for row in rows] == [1, 2, 3]
+    assert rows[:saved_epoch] == before["history"][:saved_epoch]
+    assert [row["validation_R@1"] for row in rows] == expected
+    assert after["best_validation_R@1"] == max(expected)
+    assert after["best_epoch"] == expected.index(max(expected)) + 1
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.5, "1", 3])
+def test_reject_invalid_best_epoch(value):
+    with pytest.raises(ValueError, match="best_epoch"):
+        training._resume_best_epoch({"epoch": 2, "best_epoch": value}, {})
+
+
+def test_legacy_best_epoch_requires_evidence_and_respects_ties():
+    checkpoint = {"epoch": 3, "training_split_hash": "a", "best_validation_recall_at_1": 80.0}
+    log = {
+        "training_split_hash": "a",
+        "history": [
+            {"epoch": 1, "validation_R@1": 80.0},
+            {"epoch": 2, "validation_R@1": 80.0},
+            {"epoch": 3, "validation_R@1": 65.0},
+            {"epoch": 4, "validation_R@1": 80.0},
+        ],
+    }
+    assert training._resume_best_epoch(checkpoint, {}) is None
+    assert training._resume_best_epoch(checkpoint, log) == 2
+    assert training._resume_best_epoch({**checkpoint, "best_epoch": 1}, log) == 1
+    assert training._resume_best_epoch({**checkpoint, "epoch": 1}, {}) == 1
+    assert training._resume_best_epoch({**checkpoint, "training_split_hash": "b"}, log) is None
 
 
 def test_failed_save_keeps_previous_checkpoint(experiment, monkeypatch):
@@ -238,3 +362,382 @@ def test_failed_save_keeps_previous_checkpoint(experiment, monkeypatch):
     original = torch.load(path, map_location="cpu", weights_only=False)
     assert original["epoch"] == 1
     assert original["scheduler_state_dict"] == scheduler.state_dict()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("checkpoint", [{}, {"scaler_state_dict": []}])
+def test_resume_requires_scaler_dict_even_when_disabled(enabled, checkpoint):
+    scaler = torch.amp.GradScaler("cpu", enabled=enabled)
+    with pytest.raises(ValueError, match="scaler_state_dict"):
+        training._restore_scaler_state(checkpoint, scaler)
+
+
+def test_disabled_scaler_skips_loading_empty_state(monkeypatch):
+    scaler = torch.amp.GradScaler("cpu", enabled=False)
+
+    def unexpected_load(state):
+        pytest.fail("A disabled scaler should not load state")
+
+    monkeypatch.setattr(scaler, "load_state_dict", unexpected_load)
+    training._restore_scaler_state({"scaler_state_dict": {}}, scaler)
+
+
+def test_enabled_scaler_rejects_empty_state():
+    scaler = torch.amp.GradScaler("cpu", enabled=True)
+    with pytest.raises(ValueError, match="Empty scaler_state_dict"):
+        training._restore_scaler_state({"scaler_state_dict": {}}, scaler)
+
+
+def test_incomplete_scaler_state_does_not_change_scale():
+    scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
+    original = scaler.state_dict()
+    with pytest.raises(ValueError, match="growth_factor"):
+        training._restore_scaler_state({"scaler_state_dict": {"scale": 128.0}}, scaler)
+    assert scaler.state_dict() == original
+
+
+def test_resume_restores_enabled_scaler_state():
+    # Exercise the real scaler on CPU without requiring a CUDA device.
+    saved = torch.amp.GradScaler("cpu", init_scale=128.0, growth_interval=50)
+    resumed = torch.amp.GradScaler("cpu", init_scale=1024.0)
+    training._restore_scaler_state({"scaler_state_dict": saved.state_dict()}, resumed)
+    assert resumed.state_dict() == saved.state_dict()
+
+
+@pytest.fixture
+def rng_checkpoint():
+    return {
+        "python_rng_state": training.random.getstate(),
+        "numpy_rng_state": np.random.get_state(),
+        "torch_rng_state": torch.get_rng_state(),
+    }
+
+
+@pytest.mark.parametrize("missing_key", ["python_rng_state", "numpy_rng_state", "torch_rng_state"])
+def test_missing_rng_state_fails_before_any_restore(rng_checkpoint, missing_key, monkeypatch):
+    del rng_checkpoint[missing_key]
+
+    def unexpected_restore(state):
+        pytest.fail(f"Started restoring RNGs despite missing {missing_key}")
+
+    monkeypatch.setattr(training.random, "setstate", unexpected_restore)
+    monkeypatch.setattr(np.random, "set_state", unexpected_restore)
+    monkeypatch.setattr(torch, "set_rng_state", unexpected_restore)
+    with pytest.raises(ValueError, match=missing_key):
+        training._restore_rng_state(rng_checkpoint, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("cuda_fields", [{}, {"cuda_rng_state": []}])
+def test_cuda_resume_checks_rng_before_restoring_any_state(rng_checkpoint, cuda_fields, monkeypatch):
+    rng_checkpoint.update(cuda_fields)
+
+    def unexpected_restore(state):
+        pytest.fail("Started restoring RNGs before checking CUDA states")
+
+    monkeypatch.setattr(training.random, "setstate", unexpected_restore)
+    monkeypatch.setattr(np.random, "set_state", unexpected_restore)
+    monkeypatch.setattr(torch, "set_rng_state", unexpected_restore)
+    monkeypatch.setattr(torch.cuda, "set_rng_state_all", unexpected_restore)
+    with pytest.raises(ValueError, match="cuda_rng_state"):
+        training._restore_rng_state(rng_checkpoint, torch.device("cuda"))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_cuda_rng_restore_follows_selected_device(rng_checkpoint, device, monkeypatch):
+    # Simulate a CUDA-capable machine even on a CPU-only test runner.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    restored = []
+    monkeypatch.setattr(torch.cuda, "set_rng_state_all", restored.append)
+    rng_checkpoint["cuda_rng_state"] = [torch.tensor([1, 2, 3], dtype=torch.uint8)]
+
+    training._restore_rng_state(rng_checkpoint, torch.device(device))
+
+    if device == "cpu":
+        assert restored == []
+    else:
+        torch.testing.assert_close(restored, [rng_checkpoint["cuda_rng_state"]])
+
+
+@pytest.mark.parametrize("saved_config", [None, {}, ["adam"]])
+def test_resume_requires_nonempty_training_config(saved_config):
+    with pytest.raises(ValueError, match="training_config"):
+        training._validate_training_config(saved_config, {"optimizer": "adam"})
+
+
+def test_resume_reports_all_missing_training_settings():
+    current = {"optimizer": "adam", "learning_rate": 0.0001, "batch_size": 8}
+    saved = {"optimizer": "adam"}
+    with pytest.raises(ValueError, match="learning_rate, batch_size") as error:
+        training._validate_training_config(saved, current)
+    assert "optimizer" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "saved, field",
+    [
+        ({"optimizer": "sgd"}, "optimizer"),
+        ({"optimizer": "adam", "unknown_setting": 1}, "unknown_setting"),
+    ],
+)
+def test_resume_rejects_changed_or_unrecognized_settings(saved, field):
+    with pytest.raises(ValueError, match=field):
+        training._validate_training_config(saved, {"optimizer": "adam"})
+
+
+@pytest.mark.parametrize("epoch", [None, -3, 0, 2.5, "15", True, False])
+def test_resume_rejects_invalid_epoch(epoch):
+    with pytest.raises(ValueError, match="positive integer epoch"):
+        training._resume_start_epoch({"epoch": epoch}, 21)
+
+
+@pytest.mark.parametrize("total_epochs", [15, 20])
+def test_resume_rejects_already_reached_target(total_epochs):
+    with pytest.raises(ValueError, match="--epochs to at least 21"):
+        training._resume_start_epoch({"epoch": 20}, total_epochs)
+
+
+def test_resume_allows_one_more_epoch():
+    assert training._resume_start_epoch({"epoch": 20}, 21) == 21
+
+
+@pytest.mark.parametrize("value", [0, 76.5, 82, 100.0])
+def test_resume_accepts_best_recall_percentage(value):
+    assert training._resume_best_recall({"best_validation_recall_at_1": value}) == value
+
+
+@pytest.mark.parametrize(
+    "value", [None, "82", False, True, -0.01, 100.01, float("nan"), float("inf"), float("-inf")]
+)
+def test_resume_rejects_invalid_best_recall(value):
+    with pytest.raises(ValueError, match="best_validation_recall_at_1"):
+        training._resume_best_recall({"best_validation_recall_at_1": value})
+
+
+@pytest.mark.parametrize(
+    "key, replacement",
+    [
+        pytest.param("epoch", {}, id="missing-epoch"),
+        pytest.param("best_validation_recall_at_1", {}, id="missing-best-recall"),
+        pytest.param("training_split_hash", {}, id="missing-split"),
+        pytest.param("training_split_hash", {"training_split_hash": None}, id="null-split"),
+        pytest.param("training_split_hash", {"training_split_hash": ""}, id="empty-split"),
+        pytest.param("training_split_hash", {"training_split_hash": "0" * 64}, id="different-split"),
+        pytest.param("loss_type", {}, id="missing-loss"),
+        pytest.param("loss_type", {"loss_type": "triplet"}, id="different-loss"),
+        pytest.param("scheduler_state_dict", {}, id="missing-scheduler-key"),
+        pytest.param("scheduler_state_dict", {"scheduler_state_dict": {}}, id="empty-scheduler"),
+        pytest.param(
+            "scheduler_state_dict",
+            {"scheduler_state_dict": {"step_size": 10, "gamma": 0.1, "last_epoch": 1}},
+            id="unsupported-scheduler",
+        ),
+    ],
+)
+def test_resume_rejects_invalid_checkpoint_metadata(experiment, offline_resnet, key, replacement):
+    args, _ = experiment
+    device = torch.device("cpu")
+    training.train(args, device)
+    checkpoint = torch.load(args.output_dir / "last.pt", map_location=device, weights_only=False)
+    del checkpoint[key]
+    checkpoint.update(replacement)
+    args.resume = args.output_dir / "invalid_metadata.pt"
+    torch.save(checkpoint, args.resume)
+
+    args.epochs = 2
+    with pytest.raises(ValueError, match=key):
+        training.train(args, device)
+
+
+def test_resume_matches_uninterrupted_training_on_cpu(experiment, offline_resnet, tmp_path):
+    args, _ = experiment
+    args.optimizer = "adam"
+
+    def run(directory, epochs, resume=None):
+        # Reproduce a fresh program launch, including the initial seed.
+        config = copy(args)
+        config.output_dir = directory
+        config.epochs = epochs
+        config.resume = resume
+        seed_everything(config.seed)
+        training.train(config, torch.device("cpu"))
+
+    continuous = tmp_path / "continuous"
+    interrupted = tmp_path / "interrupted"
+    run(continuous, epochs=2)
+    run(interrupted, epochs=1)
+    run(interrupted, epochs=2, resume=interrupted / "last.pt")
+
+    expected = torch.load(continuous / "last.pt", map_location="cpu", weights_only=False)
+    resumed = torch.load(interrupted / "last.pt", map_location="cpu", weights_only=False)
+    assert resumed["epoch"] == expected["epoch"] == 2
+    assert resumed["best_epoch"] == expected["best_epoch"]
+    assert resumed["best_validation_recall_at_1"] == expected["best_validation_recall_at_1"]
+    for key in ("model_state_dict", "optimizer_state_dict", "torch_rng_state"):
+        torch.testing.assert_close(resumed[key], expected[key], rtol=0, atol=0)
+    assert resumed["python_rng_state"] == expected["python_rng_state"]
+
+    expected_log = json.loads((continuous / "training_history.json").read_text())
+    resumed_log = json.loads((interrupted / "training_history.json").read_text())
+    assert [row["epoch"] for row in resumed_log["history"]] == [1, 2]
+    assert resumed_log["history"] == expected_log["history"]
+    assert expected_log["run_id"] != resumed_log["run_id"]
+    assert resumed_log["run_id"] == resumed["run_id"]
+    assert resumed_log["wandb_run_id"] is None
+    assert "wandb_run_id" not in resumed
+
+
+def test_logging_resumes_offline_and_protects_unrelated_runs(experiment, offline_resnet, monkeypatch):
+    args, manifest = experiment
+    sdk = Mock()
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    device = torch.device("cpu")
+    training.train(args, device)
+    path = args.output_dir / "training_history.json"
+    first = json.loads(path.read_text())
+    args.epochs = 2
+    args.resume = args.output_dir / "last.pt"
+    training.train(args, device)
+    log = json.loads(path.read_text())
+    sdk.init.assert_not_called()
+    assert log["run_id"] == first["run_id"]
+    assert log["history"][:1] == first["history"]
+    assert log["training_split_hash"] == manifest["sha256"]
+    assert log["training_args"]["epochs"] == 2
+    assert log["training_args"]["batch_size_places"] == 2
+    assert log["loss_type"] == "cosine_contrastive"
+
+    args.epochs = 3
+    for key in ("run_id", "training_split_hash"):
+        other = {**log, key: "unrelated"}
+        path.write_text(json.dumps(other))
+        with pytest.raises(ValueError, match=key):
+            training.train(args, device)
+        assert json.loads(path.read_text()) == other
+
+
+def test_opt_in_tracker_reuses_remote_id_and_logs_after_local_save(
+    experiment, offline_resnet, monkeypatch
+):
+    args, _ = experiment
+    args.wandb = True
+    sdk = Mock()
+    remote = sdk.init.return_value
+    remote.id = "remote-id"
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    path = args.output_dir / "training_history.json"
+    rows_on_disk = []
+
+    def observe_local_write(row):
+        rows_on_disk.append(json.loads(path.read_text())["history"][-1])
+
+    remote.log.side_effect = observe_local_write
+    training.train(args, torch.device("cpu"))
+    args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+    log = json.loads(path.read_text())
+    assert [call.kwargs["id"] for call in sdk.init.call_args_list] == [log["run_id"], "remote-id"]
+    assert log["wandb_run_id"] == "remote-id"
+    assert rows_on_disk == log["history"] == [call.args[0] for call in remote.log.call_args_list]
+    assert remote.finish.call_count == 2
+
+
+@pytest.mark.parametrize("failure", ["missing", "init", "log"])
+def test_tracking_failure_keeps_local_results(experiment, offline_resnet, monkeypatch, failure):
+    args, _ = experiment
+    args.wandb = True
+    sdk = Mock()
+    remote = sdk.init.return_value
+    remote.id = "remote-id"
+    monkeypatch.setitem(sys.modules, "wandb", None if failure == "missing" else sdk)
+    if failure == "init":
+        sdk.init.side_effect = ConnectionError("offline")
+    if failure == "log":
+        remote.log.side_effect = ConnectionError("offline")
+    with pytest.warns(UserWarning, match="W&B"):
+        training.train(args, torch.device("cpu"))
+    log = json.loads((args.output_dir / "training_history.json").read_text())
+    assert log["history"][0]["epoch"] == 1
+    assert (args.output_dir / "last.pt").is_file()
+    assert (args.output_dir / "best.pt").is_file()
+    if failure == "log":
+        remote.finish.assert_called_once()
+
+
+def test_resume_counts_real_updates_across_short_loader(tmp_path, offline_resnet, monkeypatch):
+    """Three batches per pass, eight per epoch, one skipped update after restart."""
+    # Encode the place in the red channel so alignment is observable even after shuffling.
+    places = {}
+    for pid in range(8):
+        views = []
+        for view in range(2):
+            path = tmp_path / f"{view}@{pid}@.png"
+            Image.new("RGB", (32, 32), (pid * 30, view * 50, 80)).save(path)
+            views.append(path)
+        places[str(pid)] = views
+    manifest = tmp_path / "split.json"
+    train_places = {str(i): places[str(i)] for i in range(6)}
+    save_split_manifest(
+        manifest, train_places, {"6": places["6"], "7": places["7"]}, tmp_path,
+        min_images_per_place=2, val_fraction=0.25,
+    )
+    args = parse_args([
+        "--mode", "train", "--train-dir", str(tmp_path), "--split-manifest", str(manifest),
+        "--output-dir", str(tmp_path / "run"), "--num-workers", "0", "--optimizer", "adam",
+        "--batch-size", "2", "--images-per-place", "2", "--min-images-per-place", "2",
+        "--epochs", "1", "--steps-per-epoch", "8",
+    ])
+    monkeypatch.setattr(training, "make_transform", lambda training: ToTensor())
+    prepare = training.prepare_batch
+    batches = []
+
+    def check_alignment(images, labels, device):
+        flat, ids = prepare(images, labels, device)
+        assert tuple(flat.shape) == (4, 3, 32, 32)
+        assert torch.equal((flat[:, 0, 0, 0] * 255).round().long(), ids * 30)
+        batches.append(ids.tolist())
+        return flat, ids
+
+    monkeypatch.setattr(training, "prepare_batch", check_alignment)
+
+    # Exercise the real scaler on CPU. Only the first batch after resume overflows.
+    class TestScaler(torch.amp.GradScaler):
+        def __init__(self, device, enabled):
+            super().__init__("cpu", init_scale=2.0)
+
+        def step(self, optimizer):
+            if len(batches) == 9:
+                param = next(p for p in optimizer.param_groups[0]["params"] if p.grad is not None)
+                param.grad.fill_(float("inf"))
+            return super().step(optimizer)
+
+    monkeypatch.setattr(torch.amp, "GradScaler", TestScaler)
+    scores = iter([80.0, 65.0])
+    monkeypatch.setattr(
+        training, "validation_recall_from_manifest",
+        lambda *a, **kw: {"R@1": next(scores), "R@5": 90.0, "R@10": 95.0, "R@20": 100.0},
+    )
+    seed_everything(args.seed)
+    training.train(args, torch.device("cpu"))
+    assert len(batches) == 8
+    path = args.output_dir / "training_history.json"
+    first = json.loads(path.read_text())
+    args.resume = args.output_dir / "last.pt"
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+
+    log = json.loads(path.read_text())
+    rows = log["history"]
+    assert log["run_id"] == first["run_id"]
+    assert rows[:1] == first["history"]
+    assert len(batches) == 16
+    assert [(r["epoch"], r["batches"], r["optimizer_steps"]) for r in rows] == [(1, 8, 8), (2, 8, 7)]
+    assert [r["validation_R@1"] for r in rows] == [80.0, 65.0]
+    assert all(np.isfinite(r["mean_train_loss"]) for r in rows)
+    for name, epoch, steps in [("best.pt", 1, 8), ("last.pt", 2, 15)]:
+        ckpt = torch.load(args.output_dir / name, map_location="cpu", weights_only=False)
+        assert ckpt["run_id"] == log["run_id"]
+        assert ckpt["epoch"] == epoch
+        assert ckpt["best_epoch"] == log["best_epoch"] == 1
+        states = ckpt["optimizer_state_dict"]["state"]
+        assert states and {s["step"].item() for s in states.values()} == {steps}
