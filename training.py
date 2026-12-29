@@ -407,6 +407,7 @@ def train(args, device):
                 device,
                 batch_size=args.eval_batch_size,
                 num_workers=args.num_workers,
+                utm_threshold=args.positive_dist_threshold,
             )
             current_recall = metrics["R@1"]
             improved = current_recall >= best_recall

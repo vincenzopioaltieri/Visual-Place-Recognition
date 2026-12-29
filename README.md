@@ -76,8 +76,10 @@ python main.py --mode train \
 Images are resized to 224 × 224 for both training and evaluation. During
 training, a place-disjoint GSV-XS validation split is used to track recall and
 select the best checkpoint. Validation samples one gallery reference and one
-query image per validation place, so each query has one designated positive
-gallery image by place ID. Validation R@1 selects the best checkpoint. Each
+query image per validation place. As on the test sets, recall is computed on the
+top 20 retrieved images, and a gallery image counts as a positive when it is
+within 25 m of the query (`--positive-dist-threshold`). Place ID is used only to
+build the training pairs. Validation R@1 selects the best checkpoint. Each
 completed epoch saves `last.pt`; the best checkpoint is saved as `best.pt`.
 The output directory also contains `training_history.json`.
 
