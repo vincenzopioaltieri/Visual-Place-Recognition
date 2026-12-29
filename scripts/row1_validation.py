@@ -101,18 +101,19 @@ def main(argv=None):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     print(
-        f"\nRow 1 on GSV-XS validation ({metrics['queries']} queries, {seconds}s on {device}): "
+        f"\nRow 1 on GSV-XS validation, 25 m criterion "
+        f"({metrics['queries']} queries, {seconds}s on {device}): "
         f"R@1 {metrics['R@1']}  R@5 {metrics['R@5']}  R@10 {metrics['R@10']}  R@20 {metrics['R@20']}"
     )
-    utm = metrics["utm"]
+    place_id = metrics["place_id"]
     print(
-        f"Same ranking, 25 m criterion: R@1 {utm['R@1']}  R@5 {utm['R@5']}  "
-        f"R@10 {utm['R@10']}  R@20 {utm['R@20']}"
+        f"Same ranking, Place ID criterion: R@1 {place_id['R@1']}  R@5 {place_id['R@5']}  "
+        f"R@10 {place_id['R@10']}  R@20 {place_id['R@20']}"
     )
     print(
         f"Queries with another validation place within 25 m: "
-        f"{utm['queries_with_other_places_within_threshold']}; "
-        f"pairs whose own gallery image is farther than 25 m: {utm['pairs_beyond_threshold']}"
+        f"{metrics['queries_with_other_places_within_threshold']}; "
+        f"pairs whose own gallery image is farther than 25 m: {metrics['pairs_beyond_threshold']}"
     )
     print(f"Saved to {args.output}")
 

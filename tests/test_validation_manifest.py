@@ -37,7 +37,8 @@ def test_identical_gallery_and_query_give_full_recall(tmp_path):
     metrics = validation_recall_from_manifest(model, manifest, tmp_path, "cpu", batch_size=2)
 
     assert metrics["queries"] == 4
-    assert metrics["criterion"] == "place_id"
+    assert metrics["criterion"] == "utm_distance"
+    assert metrics["positive_distance_threshold_m"] == 25.0
     assert metrics["R@1"] == pytest.approx(100.0)
     assert metrics["R@20"] == pytest.approx(100.0)
 
@@ -64,7 +65,7 @@ def test_manifest_without_pairs_is_rejected(tmp_path):
         load_validation_pairs(manifest, tmp_path)
 
 
-def test_place_id_and_25_m_criteria_compared_on_same_ranking(tmp_path):
+def test_25_m_is_the_main_criterion_and_place_id_is_reported_separately(tmp_path):
     rng = np.random.default_rng(3)
     img1 = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
     img2 = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
@@ -89,27 +90,30 @@ def test_place_id_and_25_m_criteria_compared_on_same_ranking(tmp_path):
     model = ResNetDescriptor("avg", pretrained=False, ft_strategy="zeroshot_conv5")
 
     metrics = validation_recall_from_manifest(
-        model, manifest, tmp_path, "cpu", batch_size=2, utm_threshold=25.0
+        model, manifest, tmp_path, "cpu", batch_size=2
     )
 
     # Each query's top-1 is the other place's gallery image (identical pixels).
-    assert metrics["R@1"] == pytest.approx(0.0)
-    assert metrics["R@5"] == pytest.approx(100.0)
+    assert metrics["place_id"]["R@1"] == pytest.approx(0.0)
+    assert metrics["place_id"]["R@5"] == pytest.approx(100.0)
     # 25 m: A's query is right at top-1 (B's gallery is 5 m away); B's query has no
     # gallery image within 25 m (its own is 990 m away).
-    assert metrics["utm"]["R@1"] == pytest.approx(50.0)
-    assert metrics["utm"]["R@5"] == pytest.approx(50.0)
-    assert metrics["utm"]["queries_with_other_places_within_threshold"] == 1
-    assert metrics["utm"]["pairs_beyond_threshold"] == 1
+    assert metrics["R@1"] == pytest.approx(50.0)
+    assert metrics["R@5"] == pytest.approx(50.0)
+    assert metrics["queries_with_other_places_within_threshold"] == 1
+    assert metrics["pairs_beyond_threshold"] == 1
 
 
-def test_utm_comparison_is_off_by_default(tmp_path):
+def test_threshold_changes_which_images_are_correct(tmp_path):
     names = _make_images(tmp_path, 2)
+    # Same pixels as image 0, but 100 m away: a perfect match that is geographically wrong.
+    far = "@100@0@32@T@0@0@p@0@0@0@0@0@2020@far@.jpg"
+    (tmp_path / far).write_bytes((tmp_path / names[0]).read_bytes())
     manifest = tmp_path / "split.json"
-    _write_manifest(
-        manifest,
-        [{"place_id": f"p{i}", "gallery": name, "query": name} for i, name in enumerate(names)],
-    )
+    _write_manifest(manifest, [{"place_id": "p0", "gallery": names[0], "query": far}])
     model = ResNetDescriptor("avg", pretrained=False, ft_strategy="zeroshot_conv5")
-    metrics = validation_recall_from_manifest(model, manifest, tmp_path, "cpu")
-    assert "utm" not in metrics
+
+    near = validation_recall_from_manifest(model, manifest, tmp_path, "cpu")
+    wide = validation_recall_from_manifest(model, manifest, tmp_path, "cpu", utm_threshold=200.0)
+    assert (near["R@1"], near["place_id"]["R@1"]) == (0.0, 100.0)
+    assert wide["R@1"] == 100.0

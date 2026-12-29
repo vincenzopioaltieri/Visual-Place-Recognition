@@ -28,10 +28,11 @@ def experiment(tmp_path):
     root.mkdir()
     rng = np.random.default_rng(42)
     places = {}
-    for pid in ("a", "b", "c", "d"):
+    for number, pid in enumerate(("a", "b", "c", "d")):
         places[pid] = []
         for index in range(4):
-            path = root / f"{index}@{pid}@.png"
+            # Views of a place are 1 m apart, places 1 km apart.
+            path = root / f"@{number * 1000}@{index}@{pid}@.png"
             pixels = rng.integers(0, 256, (32, 32, 3), dtype=np.uint8)
             Image.fromarray(pixels).save(path)
             places[pid].append(path)
@@ -155,7 +156,7 @@ def test_invalid_split_fails_before_model_construction(experiment, key, value, e
 
 def test_reject_training_image_disguised_as_validation_query(experiment):
     args, manifest = experiment
-    manifest["val_pairs"][0]["query"] = "0@a@.png"
+    manifest["val_pairs"][0]["query"] = "@0@0@a@.png"
     args.split_manifest.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid gallery/query pair"):
         training._load_training_split(args)
@@ -225,6 +226,40 @@ def test_last_and_best_use_validation_recall_at_one(experiment, offline_resnet, 
     history = json.loads((args.output_dir / "training_history.json").read_text())
     assert history["best_epoch"] == 1
     assert [row["optimizer_steps"] for row in history["history"]] == [1, 1]
+
+
+def test_best_checkpoint_follows_25_m_recall_not_place_id(experiment, offline_resnet, monkeypatch):
+    args, _ = experiment
+    # The two criteria disagree: 25 m prefers epoch 2, Place ID prefers epoch 1.
+    scores = iter([(60.0, 90.0), (70.0, 50.0)])
+    thresholds = []
+
+    def fake_recall(*_args, utm_threshold, **_kwargs):
+        thresholds.append(utm_threshold)
+        distance, place_id = next(scores)
+        rest = {"R@5": 95.0, "R@10": 96.0, "R@20": 97.0}
+        return {"R@1": distance, **rest, "place_id": {"R@1": place_id, **rest}}
+
+    monkeypatch.setattr(training, "validation_recall_from_manifest", fake_recall)
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+
+    assert thresholds == [25.0, 25.0]
+    best = torch.load(args.output_dir / "best.pt", map_location="cpu", weights_only=False)
+    assert best["epoch"] == best["best_epoch"] == 2
+    assert best["best_validation_recall_at_1"] == 70.0
+
+
+def test_resume_rejects_checkpoint_selected_without_distance_threshold(experiment, offline_resnet):
+    args, _ = experiment
+    training.train(args, torch.device("cpu"))
+    path = args.output_dir / "last.pt"
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    del checkpoint["training_config"]["positive_dist_threshold"]
+    torch.save(checkpoint, path)
+    args.resume, args.epochs = path, 2
+    with pytest.raises(ValueError, match="positive_dist_threshold"):
+        training.train(args, torch.device("cpu"))
 
 
 @pytest.mark.parametrize("filename", ["last.pt", "best.pt", "training_history.json"])

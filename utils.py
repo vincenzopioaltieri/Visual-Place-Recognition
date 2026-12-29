@@ -85,6 +85,7 @@ def training_config(args):
         "learning_rate": args.learning_rate,
         "weight_decay": args.weight_decay,
         "seed": args.seed,
+        "positive_dist_threshold": args.positive_dist_threshold,
     }
 
 
