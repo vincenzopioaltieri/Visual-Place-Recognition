@@ -14,7 +14,8 @@ Living engineering log tracking runs, validation metrics, Gate-only test metrics
 | Step 0 | 2026-11-26 | Team | *infra-bootstrap* | — | — | Starter repo audited; plan & theory cards created. |
 | Step 1 | 2026-12-19 | P3 (Cla) | `step1_zeroshot_r18_gap` (`scripts/row1_validation.py`) | 22.91 / 34.97 / 40.81 (CPU); 22.92 / 35.02 / 40.81 (Colab T4) — 6251 val queries, Place ID criterion | *Defer to Step 2* | Row 1 verified on val: ResNet18 ImageNet, layer4/conv5 + GAP, 512-D, 0 trainable params; split sha256 `a745ae95988f…` (56263 train / 6251 val places). |
 | Step 1 | 2026-12-27 | P4 (Vince) + P3 (Cla) | `pilot_r18_gap_*` (4 runs, Ep 1–3 + GPU `--resume` to Ep 8; top 2 to Ep 10), recalls at `tau = 25 m` | **`crop_conv4_full` (Ep 8): 25.47 / 45.98 / 55.59** (`256`-D); `full_conv5_full` (Ep 6): 23.96 / 44.42 / 54.34 (`512`-D); `full_conv5_freeze_conv4` (Ep 7): 23.48 / 43.83 / 54.09 (`512`-D); `crop_conv4_freeze_conv3` (Ep 8): 21.98 / 41.26 / 50.84 (`256`-D) | *Do not evaluate* | **Freeze `ft_strategy = crop_conv4_full`** (`256`-D, `14×14` = 196 tokens, `freeze_bn=True`) for all Step 2 heads; beats Zero-Shot on all metrics (`+2.53 pp` R@1, `+10.95 pp` R@5, `+14.76 pp` R@10). |
-| Step 2 | TBD | P1–P4 (Miky, Fede, Cla, Vince) | `step2_r18_{salad,netvlad,gem}` | TBD | TBD *(Gate 2 Table 1)* | Pick Extension (val only) → freeze Table 1. |
+| Step 2 | 2026-12-27 | P4 (Vince) | `gem_G1_learnp_lr1e4_m05` (`G1–G4` tuning, `tau = 25 m`) | **`G1` (Ep 8, `p=2.3114`): 26.00 / 44.90 / 54.97** (`256`-D); `G2` (`p=3.0` fixed): 25.24; `G4` (`lr=3e-4`): 21.95; `G3` (`m=0.2`): 11.09 | *Defer until `ms:freeze`* | **Freeze `GeM` (`G1`, `P4.17`)** (`checkpoints/vince/gem_G1_learnp_lr1e4_m05/best.pt`); beats Zero-Shot (`+3.06 pp` R@1) and GAP (`+0.53 pp` R@1). |
+| Step 2 | TBD | P1–P3 (Miky, Fede, Cla) | `step2_r18_{salad,netvlad}` | TBD | TBD *(Gate 2 Table 1)* | Freeze `SALAD` & `NetVLAD` → evaluate frozen Table 1 (7 test sets). |
 | Step 3 | TBD | Team | `step3_ext6x_*` | TBD | TBD *(Gate 3)* | Freeze extension results. |
 
 ### 1.1 Step 1 Fine-Tuning Pilot Comparison (`P4.11–P4.12`, `GSV-XS` Validation Only)
@@ -39,16 +40,29 @@ Common protocol: `ResNet18` (ImageNet-1K `DEFAULT`) + `GAP` (`avg`), `freeze_bn=
 3. **Spatial grid compatibility for Step 2 heads:** `conv4` preserves `14×14 = 196` spatial tokens (vs `7×7 = 49` on `conv5`), satisfying `SALAD` capacity (`num_clusters < 196`, allowing `M = 64`), keeping `NetVLAD` at `256 × 64 = 16,384`-D (vs `32,768`-D on `conv5`), and giving `GeM` 4× finer spatial pooling.
 4. **Step 2 budget note:** `crop_conv4_full` peaks at epoch 8 (`25.47%`) and does not improve at epochs 9–10 (`24.57%` with Place ID, `25.37%`), so Step 2 baselines should run for at least `8` epochs (`8,000` steps, extendable via `--resume` if still improving) and evaluate tighter negative margins.
 
-### 1.2 Step 2 `GeM` Validation Experiment Matrix (`P4.13–P4.14`)
+### 1.2 Step 2 `GeM` Validation Tuning & Freeze (`P4.13–P4.17`, `GSV-XS` Validation Only)
 
-Fixed settings: `backbone=resnet18`, `aggregation=gem`, `ft_strategy=crop_conv4_full` (`output_dim=256`, `freeze_bn=True`), `loss_type=cosine_contrastive`, `optimizer=adam`, `wd=1e-4`, `epochs=8`, `steps_per_epoch=1000`, `P=32`, `K=4`, `seed=42`, `splits/gsv_xs_split.json`. One-factor-at-a-time ablation around `G1`:
+Fixed settings: `backbone=resnet18`, `aggregation=gem`, `ft_strategy=crop_conv4_full` (`output_dim=256`, `14×14` grid, `freeze_bn=True`), `loss_type=cosine_contrastive`, `optimizer=adam`, `wd=1e-4`, `epochs=8`, `steps_per_epoch=1000`, `P=32`, `K=4`, `224×224` (`RandAugment(num_ops=3)`), `seed=42`, `splits/gsv_xs_split.json` (`sha256: a745ae95988fa695173eb84516c0a87a454a0fe6adcb3c3561e00ec4ed246cae`). One-factor-at-a-time ablation around `G1`; recalls recomputed on saved `best.pt` (and `last.pt` for `G4`) at `tau = 25 m`, `K = 20` on Colab T4 (`checkpoints/cla_pilot_fine_tuning/validation_25m.json`):
 
-| Run Code | `agg_config` (`p_init`, `learn_p`) | `learning_rate` | `similarity_margin` | Isolated Factor vs `G1` | Val `best R@1 / R@5 / R@10` (Ep) | Final `p` |
-| :---: | :--- | :---: | :---: | :--- | :---: | :---: |
-| **`G1`** | `{"p": 3.0, "learn_p": true}` | `1e-4` | `0.5` | Anchor baseline | *TBD* | *TBD* |
-| **`G2`** | `{"p": 3.0, "learn_p": false}` | `1e-4` | `0.5` | Fixed vs learnable `p` | *TBD* | `3.000` |
-| **`G3`** | `{"p": 3.0, "learn_p": true}` | `1e-4` | `0.2` | Tighter negative cosine margin | *TBD* | *TBD* |
-| **`G4`** | `{"p": 3.0, "learn_p": true}` | `3e-4` | `0.5` | Higher learning rate | *TBD* | *TBD* |
+| Run Code | `run_id` | `agg_config` (`p_init`, `learn_p`) | `lr` | `margin` | Best Ep | **Val `R@1` (`25 m`)** | `R@5` | `R@10` | `R@20` | `R@1` (Place ID) | Final `p` |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *Row 1 ref.* | `step1_zeroshot_r18_gap` | *Zero-Shot `conv5` + GAP (`512`-D)* | — | — | — | *22.94* | *35.03* | *40.83* | *47.32* | *22.92* | — |
+| *Pilot ref.* | `3a8c5f04af0642129f1fe932ac3e2f9b` | *`crop_conv4_full` + GAP (`256`-D)* | `1e-4` | `0.5` | 8 | *25.47* | *45.98* | *55.59* | *65.73* | *25.45* | *1.0000* |
+| **`G1` (FROZEN)** | `e3248c4f68e14b8fa7a5510d88b7cafe` | **`{"p": 3.0, "learn_p": true}`** | **`1e-4`** | **`0.5`** | **8** | **26.00** | **44.90** | **54.97** | **64.17** | **25.98** | **`2.3114`** |
+| **`G2`** | `448369d413544a279ac75f80eb298e63` | `{"p": 3.0, "learn_p": false}` | `1e-4` | `0.5` | 8 | 25.24 | 44.74 | 54.06 | 63.81 | 25.23 | `3.0000` |
+| **`G4`** | `d4d3b26daf3e4760acaf68d138caf34b` | `{"p": 3.0, "learn_p": true}` | `3e-4` | `0.5` | 6 | 21.95 | 39.79 | 48.66 | 58.18 | 21.93 | `1.4929` |
+| **`G3`** | `b86dda7d767a494980cd9c76a070b406` | `{"p": 3.0, "learn_p": true}` | `1e-4` | `0.2` | 8 | 11.09 | 25.18 | 33.51 | 43.21 | 11.09 | `2.3231` |
+
+**Validation Findings (`P4.16`):**
+1. **Learnable `p` beats both extremes (`G1` vs `G2` and GAP):** adapting `p` from `3.0` to **`2.3114`** outperforms fixed `p = 3.0` (`+0.76 pp` R@1, `+0.91 pp` R@10, lower epoch-8 train loss `0.1410` vs `0.1426`) and fine-tuned `GAP` (`p = 1.0`, `+0.53 pp` R@1), and beats Zero-Shot (`512`-D) by `+3.06 pp` R@1 at half the dimensionality (`256`-D).
+2. **`lr = 1e-4` outperforms `3e-4` (`+4.05 pp` R@1):** under a constant LR, `3e-4` (`G4`) converges fast in epoch 1 (`20.33%` Place ID) but stalls around `21.9%` (with 2 AMP overflow skips in epochs 5–6) and drives `p` down to `1.4929`; epoch 6 (`21.95%` at `25 m`) also beats epoch 8 (`21.88%`).
+3. **`margin = 0.5` strongly beats `0.2` (`+14.91 pp` R@1):** because post-ReLU `GeM` descriptors lie in the non-negative orthant ($\mathbb{R}_{\ge 0}^{256}$), forcing all negative pairs below cosine similarity `0.2` (`G3`) collapses pre-trained features (`loss = 0.3862 → 0.2584`), while `GeM`'s log-space `fp32` forward remained numerically stable (`0` NaNs across all `32,000` steps).
+
+**Frozen `GeM` Record (`P4.17` — Ready for Gate 2 Final Test after team `ms:freeze`):**
+- **Checkpoint:** `checkpoints/vince/gem_G1_learnp_lr1e4_m05/best.pt` (`run_id: e3248c4f68e14b8fa7a5510d88b7cafe`, `epoch = 8`)
+- **Model Config (`C02`/`C03`):** `backbone=resnet18`, `aggregation=gem`, `agg_config={"p": 3.0, "learn_p": true}`, `ft_strategy=crop_conv4_full`, `freeze_bn=True`, `output_dim=256`, learned `aggregator.p = 2.3114`
+- **Split & Preprocessing:** `splits/gsv_xs_split.json` (`sha256: a745ae95988fa695173eb84516c0a87a454a0fe6adcb3c3561e00ec4ed246cae`), `224×224`, `RandAugment(num_ops=3)` (train only), `Adam(lr=1e-4, wd=1e-4)`, `cosine_contrastive(margin=0.5)`, `seed=42`
+- **Frozen Val Metrics (`GSV-XS`, `tau = 25 m`, `K = 20`):** `R@1 = 26.00%`, `R@5 = 44.90%`, `R@10 = 54.97%`, `R@20 = 64.17%` *(Place ID: `25.98%`)* — **zero test sets evaluated.**
 
 ---
 
