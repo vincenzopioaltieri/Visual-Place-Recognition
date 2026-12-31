@@ -18,6 +18,7 @@ from datasets.train_dataset import save_split_manifest
 from main import model_from_checkpoint
 from models import resnet
 from models.aggregators import AGGREGATOR_REGISTRY
+from models.aggregators.netvlad import NetVLAD
 from parser import parse_args
 from utils import seed_everything
 
@@ -131,6 +132,41 @@ def test_head_initialized_once_from_train_only_then_restored(experiment, offline
     assert history["output_dim"] == 8
     assert history["aggregation"] == "netvlad"
     assert [row["epoch"] for row in history["history"]] == [1, 2]
+
+
+def test_netvlad_initializes_before_training_and_resumes_saved_head(
+    experiment, offline_resnet, monkeypatch
+):
+    args, manifest = experiment
+    args.aggregation = "netvlad"
+    args.agg_config = {"num_clusters": 4, "num_descriptors": 32, "samples_per_image": 8}
+    events = []
+    initialize = NetVLAD.init_aggregator
+    train_epoch = training._train_epoch
+    saved = None
+
+    def record_init(head, model, loader, device):
+        assert loader.dataset.place_ids == manifest["train_place_ids"]
+        initialize(head, model, loader, device)
+        events.append("init")
+
+    def record_epoch(model, *rest):
+        events.append("epoch")
+        if saved is not None:
+            for name, value in model.aggregator.state_dict().items():
+                assert torch.equal(value, saved["aggregator." + name])
+        return train_epoch(model, *rest)
+
+    monkeypatch.setattr(NetVLAD, "init_aggregator", record_init)
+    monkeypatch.setattr(training, "_train_epoch", record_epoch)
+    training.train(args, torch.device("cpu"))
+    assert events == ["init", "epoch"]
+
+    args.resume = args.output_dir / "last.pt"
+    saved = torch.load(args.resume, map_location="cpu", weights_only=False)["model_state_dict"]
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+    assert events == ["init", "epoch", "epoch"]
 
 
 @pytest.mark.parametrize(
