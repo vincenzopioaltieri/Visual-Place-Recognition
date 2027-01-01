@@ -44,7 +44,7 @@ Common protocol: `ResNet18` (ImageNet-1K `DEFAULT`) + `GAP` (`avg`), `freeze_bn=
 
 - **Decision:** keep Adam for all heads. It beats the best SGD run by `5.73 pp` `R@1`.
 - **Limit:** SGD was still improving at epoch 8 and its best run uses the highest `lr` tested, so the result holds for this budget and these learning rates only.
-- Checkpoints and histories: shared Drive, `checkpoints/cla_adam_vs_sgd/`.
+- Checkpoints and histories: shared Drive, `checkpoints/cla_adam_vs_sgd/` (S1, S2) and `checkpoints/cla_pilot_fine_tuning/crop_conv4_full/` (A1).
 
 **Selection Rationale (`P4.12`):**
 1. **Best on all four metrics when each strategy is taken at its best-`R@1` epoch (`R@1 = 25.47%`, `R@5 = 45.98%`, `R@10 = 55.59%`, `R@20 = 65.73%`)** on `GSV-XS` validation, beating Zero-Shot (`22.94% / 35.03% / 40.83% / 47.32%`) by `+2.53 / +10.95 / +14.76 / +18.41 pp` at **half the descriptor size (`256`-D vs `512`-D)** while pruning `layer4`. At epoch 8 alone, `full_conv5_full` is slightly higher on `R@10` (`56.04%`) and `R@20` (`66.41%`, both with Place ID: that epoch was not saved), but selection is based on `R@1`.
