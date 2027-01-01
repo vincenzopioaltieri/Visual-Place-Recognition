@@ -33,6 +33,18 @@ Common protocol: `ResNet18` (ImageNet-1K `DEFAULT`) + `GAP` (`avg`), `freeze_bn=
 
 **Extension to 10 epochs (top two strategies, same settings):** `crop_conv4_full` levels off after epoch 8 (`25.37%` `R@1` at epoch 10), so the best checkpoint does not change. `full_conv5_full` drops from `23.96%` (epoch 6) to `22.60%` (epoch 10) while its training loss keeps decreasing, which suggests overfitting. Checkpoints and histories: shared Drive, `checkpoints/cla_pilot_fine_tuning/`.
 
+**Optimizer check: Adam vs SGD (`GSV-XS` validation only).** Same setup as `crop_conv4_full` above (`ResNet18 + GAP`, margin `0.5`, 8 epochs, seed 42, same split). Only the optimizer and its learning rate change. Recalls at `tau = 25 m`, epoch 8.
+
+| Run | `run_id` | Optimizer | `lr` | `R@1` | `R@5` | `R@10` | `R@20` |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **A1** | `3a8c5f04af0642129f1fe932ac3e2f9b` | **Adam** | `1e-4` | **25.47** | **45.98** | **55.59** | **65.73** |
+| S1 | `84e32b0e8ff24130b410e53306b68133` | SGD (momentum 0.9) | `1e-2` | 16.13 | 34.52 | 43.80 | 53.56 |
+| S2 | `edc3e46f05fd448ba7c0be89a49b9377` | SGD (momentum 0.9) | `3e-2` | 19.74 | 39.02 | 48.17 | 58.58 |
+
+- **Decision:** keep Adam for all heads. It beats the best SGD run by `5.73 pp` `R@1`.
+- **Limit:** SGD was still improving at epoch 8 and its best run uses the highest `lr` tested, so the result holds for this budget and these learning rates only.
+- Checkpoints and histories: shared Drive, `checkpoints/cla_adam_vs_sgd/`.
+
 **Selection Rationale (`P4.12`):**
 1. **Best on all four metrics when each strategy is taken at its best-`R@1` epoch (`R@1 = 25.47%`, `R@5 = 45.98%`, `R@10 = 55.59%`, `R@20 = 65.73%`)** on `GSV-XS` validation, beating Zero-Shot (`22.94% / 35.03% / 40.83% / 47.32%`) by `+2.53 / +10.95 / +14.76 / +18.41 pp` at **half the descriptor size (`256`-D vs `512`-D)** while pruning `layer4`. At epoch 8 alone, `full_conv5_full` is slightly higher on `R@10` (`56.04%`) and `R@20` (`66.41%`, both with Place ID: that epoch was not saved), but selection is based on `R@1`.
 2. **No early saturation & full fine-tuning > partial freezing:** both `conv5` variants plateau by epochs 6–7 (`23.96%` and `23.48%`), whereas `crop_conv4_full` keeps improving through epoch 8, then stays stable up to epoch 10 (`25.37%`), and outperforms `crop_conv4_freeze_conv3` by `+3.49 pp` `R@1` (`full_conv5_full` also beats `full_conv5_freeze_conv4` by `+0.48 pp`).
