@@ -17,6 +17,7 @@ class IdentityBackbone(torch.nn.Module):
 def test_centers_filters_and_bias_start_from_squared_distances():
     model = IdentityBackbone()
     head = NetVLAD(in_channels=2, num_clusters=2)
+    assert head.init_alpha is None and head.num_sampled_descriptors is None
     original = list(head.parameters())
     # Two images with three positions each. The second channel is constant.
     images = torch.tensor([
@@ -32,6 +33,10 @@ def test_centers_filters_and_bias_start_from_squared_distances():
     torch.testing.assert_close(head.centroids[order], centers)
     # Squared distance gaps are 288, 256, 224 and their mirror image.
     alpha = np.log(100.0) / 256
+    assert head.init_alpha == pytest.approx(alpha)
+    assert head.num_sampled_descriptors == 6
+    assert head.num_descriptors == 50_000
+    assert set(head.state_dict()) == {"centroids", "conv.weight", "conv.bias"}
     torch.testing.assert_close(head.conv.weight[order, :, 0, 0], 2 * alpha * centers)
     torch.testing.assert_close(head.conv.bias[order], -alpha * centers.square().sum(1))
 
@@ -70,6 +75,7 @@ def test_invalid_samples_leave_parameters_untouched(values, error):
     with pytest.raises(ValueError, match=error):
         head.init_aggregator(model, loader, "cpu")
     assert not model.training
+    assert head.init_alpha is None and head.num_sampled_descriptors is None
     assert all(torch.equal(p, old) for p, old in zip(head.parameters(), before))
 
 

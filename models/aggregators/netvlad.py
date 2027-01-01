@@ -28,6 +28,9 @@ class NetVLAD(BaseAggregator):
         if type(init_seed) is not int or not 0 <= init_seed < 2**32:
             raise ValueError("init_seed must be an integer in [0, 2**32).")
         self.init_seed = init_seed
+        # Diagnostics from a successful K-means fit, separate from the learned state.
+        self.init_alpha = None
+        self.num_sampled_descriptors = None
         self.centroids = nn.Parameter(torch.randn(num_clusters, in_channels))
         self.conv = nn.Conv2d(in_channels, num_clusters, kernel_size=1, bias=True)
 
@@ -95,6 +98,8 @@ class NetVLAD(BaseAggregator):
         self.centroids.copy_(centers)
         self.conv.weight.copy_(weights)
         self.conv.bias.copy_(bias)
+        self.init_alpha = float(alpha)
+        self.num_sampled_descriptors = len(samples)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         if features.ndim != 4:

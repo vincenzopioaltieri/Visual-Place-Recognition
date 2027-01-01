@@ -16,7 +16,9 @@ from datasets.train_dataset import PlaceDataset, load_split_manifest
 from datasets.transforms import make_transform
 from evaluation import RECALL_VALUES, load_validation_pairs, validation_recall_from_manifest
 from models import ResNetDescriptor
-from utils import LOSS_TYPE, contrastive_loss, model_config, save_checkpoint, training_config
+from utils import (
+    LOSS_TYPE, contrastive_loss, model_config, save_checkpoint, save_torch_atomic, training_config,
+)
 
 
 def _restore_scaler_state(checkpoint, scaler):
@@ -278,12 +280,17 @@ def _resume_best_epoch(checkpoint, previous_history):
 
 def train(args, device):
     history_path = args.output_dir / "training_history.json"
+    init_path = args.output_dir / "netvlad_init.pt"
+    if args.resume is None and args.aggregation == "netvlad" and init_path.exists():
+        raise ValueError(f"{init_path} already exists. Use a new --output-dir or resume a checkpoint.")
     same_directory = False
     if args.resume is not None:
         same_directory = args.resume.resolve().parent == args.output_dir.resolve()
         if not same_directory:
             # A different destination may contain notes, but never replace another run.
-            for path in (history_path, args.output_dir / "last.pt", args.output_dir / "best.pt"):
+            for path in (
+                history_path, init_path, args.output_dir / "last.pt", args.output_dir / "best.pt",
+            ):
                 if path.exists():
                     raise ValueError(
                         f"Cannot resume into {args.output_dir}: {path.name} already exists. "
@@ -321,8 +328,26 @@ def train(args, device):
         agg_config=args.agg_config,
     ).to(device)
     # Initialize data-dependent heads before collecting their trainable parameters.
+    initialization_data = None
     if args.resume is None:
         model.init_aggregator(training_loader, device)
+        if model.aggregation == "netvlad":
+            head = model.aggregator
+            # Keep the original centers independent of subsequent optimizer updates.
+            initialization_data = {
+                **model_config(model),
+                "centroids": head.centroids.detach().cpu().clone(),
+                "num_clusters": head.num_clusters,
+                "in_channels": head.in_channels,
+                "alpha": head.init_alpha,
+                "num_descriptors": head.num_descriptors,
+                "num_sampled_descriptors": head.num_sampled_descriptors,
+                "samples_per_image": head.samples_per_image,
+                "init_seed": head.init_seed,
+                "seed": args.seed,
+                "source_split": "train",
+                "training_split_hash": args.training_split_hash,
+            }
     optimizer = _build_optimizer(model, args)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     start_epoch, best_recall, best_epoch = 1, -1.0, None
@@ -373,6 +398,9 @@ def train(args, device):
     args.run_id = checkpoint.get("run_id") or uuid4().hex
     args.wandb_run_id = checkpoint.get("wandb_run_id")
     del checkpoint
+    if initialization_data is not None:
+        initialization_data["run_id"] = args.run_id
+        save_torch_atomic(init_path, initialization_data)
     print(f"Run {args.run_id} | history: {history_path}")
     # Keep the existing batch_size_places field for readers of earlier logs.
     settings = training_config(args)

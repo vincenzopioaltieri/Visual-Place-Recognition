@@ -89,11 +89,20 @@ def training_config(args):
     }
 
 
+def save_torch_atomic(path, data):
+    """Publish a complete PyTorch file only after serialization succeeds."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the temporary file on the same filesystem for an atomic replacement.
+    with TemporaryDirectory(dir=path.parent) as temp_dir:
+        temporary_path = Path(temp_dir) / path.name
+        torch.save(data, temporary_path)
+        temporary_path.replace(path)
+
+
 def save_checkpoint(
     path, model, optimizer, scaler, epoch, best_recall, args, *, best_epoch=None, scheduler=None
 ):
     """Write a C03 snapshot without replacing a valid file on serialization failure."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -118,11 +127,7 @@ def save_checkpoint(
     if getattr(args, "wandb_run_id", None) is not None:
         checkpoint["wandb_run_id"] = args.wandb_run_id
 
-    # Keep the temporary file on the same filesystem for an atomic replacement.
-    with TemporaryDirectory(dir=path.parent) as temp_dir:
-        temporary_path = Path(temp_dir) / path.name
-        torch.save(checkpoint, temporary_path)
-        temporary_path.replace(path)
+    save_torch_atomic(path, checkpoint)
 
 
 def save_reproducible_checkpoint(
