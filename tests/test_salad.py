@@ -82,3 +82,13 @@ def test_salad_resnet_wrapper_smoke_run(global_dim):
     loss = descriptors.pow(2).sum()
     loss.backward()
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.aggregator.parameters())
+
+
+def test_salad_experiment_plan_configs_valid_for_t4():
+    from scripts.salad_experiment_plan import EXPERIMENTS, estimate_resources
+
+    for exp in EXPERIMENTS:
+        est = estimate_resources(exp)
+        assert est["valid_clusters"] is True
+        assert est["output_dim"] == exp.num_clusters * exp.cluster_dim + exp.global_dim
+        assert est["fits_t4"] is True
