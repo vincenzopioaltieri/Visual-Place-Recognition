@@ -12,8 +12,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.aggregators.salad import SALAD
-
 # Built-in lazy module/class targets so P2 (NetVLAD) and P4 (GeM)
 # can add their files independently without merge conflicts in this module.
 _LAZY_AGGREGATORS = {
@@ -63,6 +61,7 @@ class GlobalAvgPool(BaseAggregator):
 
 
 from models.aggregators.gem import GeM  # noqa: E402
+from models.aggregators.salad import SALAD  # noqa: E402
 
 AGGREGATOR_REGISTRY: dict[str, type[nn.Module]] = {
     "avg": GlobalAvgPool,
