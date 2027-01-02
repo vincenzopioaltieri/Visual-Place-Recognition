@@ -18,6 +18,7 @@ from datasets.train_dataset import save_split_manifest
 from main import model_from_checkpoint
 from models import resnet
 from models.aggregators import AGGREGATOR_REGISTRY
+from models.aggregators.netvlad import NetVLAD
 from parser import parse_args
 from utils import seed_everything
 
@@ -89,7 +90,16 @@ def test_gap_training_uses_manifest_pairs_and_produces_evaluable_checkpoint(
     assert restored.aggregation == "avg"
     assert restored.ft_strategy == "crop_conv4_full"
     assert restored.output_dim == 256
+    assert not (args.output_dir / "netvlad_init.pt").exists()
     assert offline_resnet == [True, False]
+
+
+def test_gem_training_creates_no_netvlad_snapshot(experiment, offline_resnet):
+    args, _ = experiment
+    args.aggregation = "gem"
+    training.train(args, torch.device("cpu"))
+    assert (args.output_dir / "last.pt").is_file()
+    assert not (args.output_dir / "netvlad_init.pt").exists()
 
 
 def test_head_initialized_once_from_train_only_then_restored(experiment, offline_resnet, monkeypatch):
@@ -114,8 +124,8 @@ def test_head_initialized_once_from_train_only_then_restored(experiment, offline
             assert self.bn.training == self.training
             return self.bn(self.projection(features.mean((2, 3))))
 
-    monkeypatch.setitem(AGGREGATOR_REGISTRY, "netvlad", MockHead)
-    args.aggregation = "netvlad"
+    monkeypatch.setitem(AGGREGATOR_REGISTRY, "mock_head", MockHead)
+    args.aggregation = "mock_head"
     args.agg_config = {"num_clusters": 8}
     args.ft_strategy = "crop_conv4_freeze_conv3"
     args.optimizer = "adamw"
@@ -129,8 +139,90 @@ def test_head_initialized_once_from_train_only_then_restored(experiment, offline
     assert calls == [manifest["train_place_ids"]]
     history = json.loads((args.output_dir / "training_history.json").read_text())
     assert history["output_dim"] == 8
-    assert history["aggregation"] == "netvlad"
+    assert history["aggregation"] == "mock_head"
     assert [row["epoch"] for row in history["history"]] == [1, 2]
+
+
+def test_netvlad_initializes_before_training_and_resumes_saved_head(
+    experiment, offline_resnet, monkeypatch
+):
+    args, manifest = experiment
+    args.aggregation = "netvlad"
+    args.agg_config = {"num_clusters": 4, "init_seed": 13, "samples_per_image": 8}
+    init_path = args.output_dir / "netvlad_init.pt"
+    events = []
+    initialize = NetVLAD.init_aggregator
+    train_epoch = training._train_epoch
+    saved = None
+
+    def record_init(head, model, loader, device):
+        assert loader.dataset.place_ids == manifest["train_place_ids"]
+        initialize(head, model, loader, device)
+        events.append("init")
+
+    def record_epoch(model, *rest):
+        events.append("epoch")
+        if saved is None:
+            snapshot = torch.load(init_path, map_location="cpu", weights_only=True)
+            assert torch.equal(snapshot["centroids"], model.aggregator.centroids)
+            assert snapshot["centroids"].shape == (4, 256)
+            assert not snapshot["centroids"].requires_grad
+            assert snapshot["alpha"] == model.aggregator.init_alpha > 0
+            assert snapshot["source_split"] == "train"
+            assert snapshot["training_split_hash"] == manifest["sha256"]
+            assert snapshot["run_id"] == args.run_id
+            assert snapshot["seed"] == args.seed
+            assert snapshot["init_seed"] == 13
+            assert snapshot["num_clusters"] == 4 and snapshot["in_channels"] == 256
+            assert snapshot["num_descriptors"] == 50_000
+            assert snapshot["samples_per_image"] == 8
+            assert snapshot["num_sampled_descriptors"] == 2 * 2 * 8
+        else:
+            for name, value in model.aggregator.state_dict().items():
+                assert torch.equal(value, saved["aggregator." + name])
+        return train_epoch(model, *rest)
+
+    monkeypatch.setattr(NetVLAD, "init_aggregator", record_init)
+    monkeypatch.setattr(training, "_train_epoch", record_epoch)
+    training.train(args, torch.device("cpu"))
+    assert events == ["init", "epoch"]
+    original = init_path.read_bytes()
+
+    args.resume = args.output_dir / "last.pt"
+    saved = torch.load(args.resume, map_location="cpu", weights_only=False)["model_state_dict"]
+    args.epochs = 2
+    training.train(args, torch.device("cpu"))
+    assert events == ["init", "epoch", "epoch"]
+    assert init_path.read_bytes() == original
+
+
+def test_new_netvlad_run_protects_existing_initialization(experiment, offline_resnet):
+    args, _ = experiment
+    args.aggregation = "netvlad"
+    args.output_dir.mkdir()
+    path = args.output_dir / "netvlad_init.pt"
+    path.write_bytes(b"previous run")
+    with pytest.raises(ValueError, match="netvlad_init.pt already exists"):
+        training.train(args, torch.device("cpu"))
+    assert path.read_bytes() == b"previous run"
+    assert not offline_resnet
+
+
+def test_failed_netvlad_snapshot_leaves_no_partial_file(experiment, offline_resnet, monkeypatch):
+    args, _ = experiment
+    args.aggregation = "netvlad"
+    args.agg_config = {"num_clusters": 4, "num_descriptors": 24}
+
+    def interrupted_save(data, path):
+        assert path.name == "netvlad_init.pt"
+        assert data["num_sampled_descriptors"] == 24
+        path.write_bytes(b"partial write")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", interrupted_save)
+    with pytest.raises(OSError, match="disk full"):
+        training.train(args, torch.device("cpu"))
+    assert not list(args.output_dir.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -262,7 +354,7 @@ def test_resume_rejects_checkpoint_selected_without_distance_threshold(experimen
         training.train(args, torch.device("cpu"))
 
 
-@pytest.mark.parametrize("filename", ["last.pt", "best.pt", "training_history.json"])
+@pytest.mark.parametrize("filename", ["last.pt", "best.pt", "training_history.json", "netvlad_init.pt"])
 def test_resume_protects_results_in_another_directory(experiment, offline_resnet, tmp_path, filename):
     args, _ = experiment
     device = torch.device("cpu")

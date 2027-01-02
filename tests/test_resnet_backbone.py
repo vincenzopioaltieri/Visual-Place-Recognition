@@ -7,6 +7,7 @@ import torch.nn as nn
 from models import FT_STRATEGIES, ResNetDescriptor
 from models.aggregators import (
     AGGREGATOR_REGISTRY,
+    _LAZY_AGGREGATORS,
     BaseAggregator,
     GlobalAvgPool,
     build_aggregator,
@@ -185,6 +186,17 @@ def test_global_avg_pool_standalone():
     assert gap.init_aggregator(None, None, torch.device("cpu")) is None
 
 
+def test_netvlad_registry_dispatch_and_global_normalization():
+    model = ResNetDescriptor(
+        pretrained=False, aggregation="netvlad", agg_config={"num_clusters": 4}
+    ).eval()
+    assert model.output_dim == 4 * model.feature_dim
+    with torch.no_grad():
+        out = model(torch.randn(2, 3, 64, 64))
+    assert out.shape == (2, model.output_dim)
+    torch.testing.assert_close(out.norm(dim=1), torch.ones(2))
+
+
 def test_custom_aggregator_registration_dispatch_and_init_hook(monkeypatch):
     class _DummyHead(BaseAggregator):
         def __init__(self, in_channels: int, proj_dim: int = 64):
@@ -240,8 +252,9 @@ def test_validation_and_error_handling(monkeypatch):
         ResNetDescriptor(
             pretrained=False, aggregation="avg", agg_config={"in_channels": 128}
         )
-    with pytest.raises(NotImplementedError):
-        ResNetDescriptor(pretrained=False, aggregation="netvlad")
+    monkeypatch.setitem(_LAZY_AGGREGATORS, "missing", ("models.aggregators.missing", "Missing"))
+    with pytest.raises(NotImplementedError, match="missing"):
+        build_aggregator("missing", in_channels=256)
     with pytest.raises(TypeError):
         register_aggregator("bad", object)  # type: ignore[arg-type]
 
