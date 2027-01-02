@@ -78,6 +78,23 @@ Fixed settings: `backbone=resnet18`, `aggregation=gem`, `ft_strategy=crop_conv4_
 
 ---
 
+### 1.3 Step 2 NetVLAD experiments (P2.18–P2.19, GSV-XS validation only)
+
+**Design.** We compared 32 and 64 clusters using commit `1dcedb1`. Both runs used the shared GSV-XS split (`a745ae95988f`, 56,263 training and 6,251 validation places), ImageNet ResNet18 cropped at conv4, `crop_conv4_full`, frozen BatchNorm statistics, 224 × 224 inputs, training RandAugment (3 operations) and seed 42. Each run initialized its own centroids with k-means++ on 50,000 training descriptors (50 per image, 10 initializations, seed 42). We kept Adam at a constant learning rate of 1e-4 and weight decay of 1e-4, using the GAP pilot as a reference. Both used cosine contrastive loss with margin 0.5.
+
+**Budget.** Each run completed 8 epochs of 1,000 batches (32 places × 4 images) on a Colab Tesla T4 with AMP. Each processed 8,000 batches and completed 8,000 optimizer updates. We saved `netvlad_init.pt`, `training_history.json`, `last.pt` and `best.pt` separately for each run. We checked the epoch history and checkpoint metadata against the split and run IDs.
+
+| Run | Run ID | K | D | FP32 / image | Best epoch | R@1 | R@5 | R@10 | R@20 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| N32 | `c11ef1b5eeee46f5ad52b1f39dc0d34c` | 32 | 8,192 | 32 KiB | 8 | 21.76 | 41.31 | 50.54 | 60.90 |
+| N64 | `8a2c344dcb774d458b2699f6a111b138` | 64 | 16,384 | 64 KiB | 7 | 20.94 | 39.79 | 49.14 | 58.87 |
+
+**Measurements.** The 6,251-image gallery requires 195.34 MiB for N32 and 390.69 MiB for N64 in FP32. Two synthetic training updates at batch size 128 peaked at 1,700.06 and 1,704.31 MiB of PyTorch GPU allocations. During the eight real epochs, including validation and checkpoint writes, peak allocations were 1,696.06 and 1,701.19 MiB. The epochs took 65 min 53 s and 66 min 57 s respectively, excluding setup.
+
+**Validation.** Recall values are percentages from the checkpoint with the highest validation R@1 (25 m, top 20). N32 led by 0.82 percentage points with half the descriptor storage. This comparison uses one seed and fixes the optimizer and learning rate. No final benchmark has been evaluated for these runs.
+
+---
+
 ## 2. Gate Retrospectives
 
 ### Gate 0 Retrospective — Onboarding & Infrastructure *(Target: 2026-12-01)*
