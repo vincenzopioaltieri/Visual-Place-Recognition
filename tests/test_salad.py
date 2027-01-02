@@ -39,7 +39,7 @@ def test_salad_fp16_safe_with_zero_and_large_inputs():
     agg = SALAD(in_channels=256, num_clusters=32, cluster_dim=32, global_dim=128)
     for x in (
         torch.zeros(2, 256, 14, 14, dtype=torch.float16, requires_grad=True),
-        torch.randn(2, 256, 14, 14, dtype=torch.float16, requires_grad=True) * 20.0,
+        (torch.randn(2, 256, 14, 14, dtype=torch.float16) * 20.0).requires_grad_(True),
     ):
         with torch.autocast(device_type="cpu", dtype=torch.float16, enabled=False):
             out = agg(x)
@@ -48,6 +48,7 @@ def test_salad_fp16_safe_with_zero_and_large_inputs():
         assert torch.isfinite(out).all()
         loss = out.sum()
         loss.backward()
+        assert x.grad is not None
         assert torch.isfinite(x.grad).all()
 
 
