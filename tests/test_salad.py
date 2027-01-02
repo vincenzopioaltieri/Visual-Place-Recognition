@@ -92,3 +92,47 @@ def test_salad_experiment_plan_configs_valid_for_t4():
         assert est["valid_clusters"] is True
         assert est["output_dim"] == exp.num_clusters * exp.cluster_dim + exp.global_dim
         assert est["fits_t4"] is True
+
+
+def test_salad_tuning_summary_selects_highest_val_r1(tmp_path):
+    import json
+    from scripts.salad_tuning_summary import format_markdown_table, select_best_run, summarize_run
+
+    for name, dim, r1, r10 in [("S1", 2304, 28.5, 57.0), ("S2", 2048, 27.1, 55.2)]:
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        (run_dir / "training_history.json").write_text(
+            json.dumps(
+                {
+                    "aggregation": "salad",
+                    "ft_strategy": "crop_conv4_full",
+                    "training_split_hash": "abc123",
+                    "output_dim": dim,
+                    "agg_config": {"num_clusters": 64, "cluster_dim": 32, "global_dim": dim - 2048},
+                    "training_args": {"learning_rate": 1e-4},
+                    "similarity_margin": 0.5,
+                    "run_id": f"run_{name}",
+                    "best_epoch": 8,
+                    "history": [
+                        {
+                            "epoch": 8,
+                            "batches": 1000,
+                            "optimizer_steps": 1000,
+                            "mean_train_loss": 0.12,
+                            "validation_R@1": r1,
+                            "validation_R@5": 48.0,
+                            "validation_R@10": r10,
+                            "validation_R@20": 66.0,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summaries = [summarize_run(tmp_path / "S1"), summarize_run(tmp_path / "S2")]
+    winner = select_best_run(summaries)
+    assert winner["run_name"] == "S1"
+    table = format_markdown_table(summaries, winner["run_name"])
+    assert "**`S1` (BEST)**" in table
+    assert "| 2304 |" in table
